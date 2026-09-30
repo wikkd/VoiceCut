@@ -21,7 +21,8 @@ class Text2SemanticLightningModule(LightningModule):
         self.config = config
         self.top_k = 3
         self.model = Text2SemanticDecoder(config=config, top_k=self.top_k)
-        pretrained_s1 = config.get("pretrained_s1")
+        pretrained_s1 = config.get("pretrained_s1") or config.get("train", {}).get(
+            "pretrained_s1")
         if pretrained_s1 and is_train:
             # print(self.load_state_dict(torch.load(pretrained_s1,map_location="cpu")["state_dict"]))
             print(
@@ -123,7 +124,7 @@ class Text2SemanticLightningModule(LightningModule):
         parameters_names.append([name_param_pair[0] for name_param_pair in self.model.named_parameters()])
         lm_opt = ScaledAdam(
             model_parameters,
-            lr=0.01,
+            lr=self.config["optimizer"]["lr"],
             betas=(0.9, 0.95),
             clipping_scale=2.0,
             parameters_names=parameters_names,

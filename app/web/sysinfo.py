@@ -1,8 +1,10 @@
-"""系统性能监控路由（CPU / 内存 / GPU，供顶部导航栏性能显示）。"""
+"""系统性能监控路由（CPU / 内存 / GPU + 最近错误自省）。"""
 from __future__ import annotations
 
 import psutil
 from flask import Blueprint, jsonify
+
+from app.log import recent_errors
 
 bp = Blueprint("sysinfo", __name__)
 
@@ -43,14 +45,37 @@ def _gpu_info() -> dict | None:
         return None
 
 
-@bp.get("/api/sysperf")
-def api_sysperf() -> object:
+def _remote_info() -> dict:
+    """Mac worker 路由状态。health 有缓存（正 30s/负 60s），3s 轮询无探测风暴；
+    任何异常都不能拖垮整个 sysperf（顶栏还指着它），降级为 error 态。"""
+    try:
+        from app import remote as remote_mod
+
+        return remote_mod.status()
+    except Exception:  # noqa: BLE001
+        return {"enabled": True, "online": False, "error": True}
+
+
+def collect() -> dict:
+    """sysperf 快照（/api/sysperf 路由与监视推送 app.monitor_push 共用）。"""
     vm = psutil.virtual_memory()
-    return jsonify({
+    return {
         "cpu": psutil.cpu_percent(interval=None),
         "cpu_cores": psutil.cpu_count(),
         "mem": vm.percent,
         "mem_used": vm.used,
         "mem_total": vm.total,
         "gpu": _gpu_info(),
-    })
+        "remote": _remote_info(),
+    }
+
+
+@bp.get("/api/sysperf")
+def api_sysperf() -> object:
+    return jsonify(collect())
+
+
+@bp.get("/api/logs/recent")
+def api_recent_errors() -> object:
+    """最近错误自省（WARNING+ 环形缓冲，时间序；历史错误在 voicecut.log）。"""
+    return jsonify({"errors": recent_errors()})

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -12,10 +13,12 @@ from app import dataset as dataset_mod
 from app import db as db_mod
 from app import denoise as denoise_mod
 from app import project as project_mod
+from app import remote as remote_mod
 from app import separate as separate_mod
 from app import subtitles as subtitles_mod
 from app import transcribe as transcribe_mod
 from app import voice_quality as vq_mod
+from app.asr_cache import AsrCache
 from app.audio_ops import compute_peaks, read_wav
 from app.ffmpeg_util import export_segment, extract_audio, remux_preview, trim_silence
 from app.media_store import MediaItem
@@ -42,32 +45,79 @@ def list_items() -> object:
 
 @bp.delete("/api/items/<item_id>")
 def delete_item(item_id: str) -> object:
+    """删除素材 = 移入回收站（可撤销）。
+
+    快照进 deleted_items 表 + 文件移到 workdir/trash/<item_id>/（而不是直接
+    unlink），demucs 中间目录直接删除（可由重新分离再生，不值得占回收站）。
+    撤销走 POST /api/items/<item_id>/restore；超期回收站启动时清理。
+    """
     c = ctx()
     item = c.store.get(item_id)
-    c.store.remove(item_id)
-    if item is not None:
-        _delete_item_files(c, item)
-    return jsonify({"ok": True})
+    if item is None:
+        return jsonify({"error": "素材不存在"}), 404
+    files = _move_item_files_to_trash(c, item)
+    c.store.remove_to_trash(item_id, files)
+    shutil.rmtree(c.cfg.workdir / "demucs" / item_id, ignore_errors=True)
+    return jsonify({"ok": True, "restorable": True,
+                    "files": len(files)})
 
 
-def _delete_item_files(c, item: MediaItem) -> None:
-    """尽力删除素材工作文件（wav/预览/字幕/来源副本），失败静默。"""
-    paths = {p for p in (item.wav_path, item.preview_mp4) if p}
+@bp.post("/api/items/<item_id>/restore")
+def restore_item(item_id: str) -> object:
+    """从回收站恢复素材：文件移回原位 + 快照重插（声纹/转写缓存重新计算）。"""
+    c = ctx()
+    conn = db_mod.get_conn(c.cfg.workdir)
+    files = db_mod.trash_files(conn, item_id)
+    if files is None:
+        return jsonify({"error": "回收站中不存在（可能已超期清理）"}), 404
+    missing = []
+    for f in files:
+        src, dst = Path(f["to"]), Path(f["from"])
+        if src.exists() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(dst)
+        elif not dst.exists():
+            missing.append(dst.name)
+    c.store.restore_from_db(item_id)
+    return jsonify({"ok": True, "missing_files": missing})
+
+
+_TRASH_TTL = 14 * 86400.0
+
+
+def _move_item_files_to_trash(c, item: MediaItem) -> list[dict]:
+    """把素材工作文件移进 workdir/trash/<item_id>/，返回移动映射。
+
+    尽力而为：单个文件移动失败不阻断删除（退化为旧行为的孤儿文件，
+    由启动孤儿清扫兜底）。wav/预览/字幕/来源副本（限 workdir 内）都进回收站。
+    """
+    paths: list[Path] = []
+    for p in (item.wav_path, item.preview_mp4):
+        if p:
+            paths.append(Path(p))
     f = item.extra.get("subs_file")
     if f:
-        paths.add(Path(f))
+        paths.append(Path(f))
     src = Path(item.source) if item.source else None
     wd = Path(c.cfg.workdir).resolve()
-    if (src and src not in paths and src.exists()
-            and src.resolve().is_relative_to(wd)):
-        paths.add(src)
+    if src and src.exists() and src.resolve().is_relative_to(wd) \
+            and src not in paths:
+        paths.append(src)
+    tdir = wd / "trash" / item.id
+    moved: list[dict] = []
     for p in paths:
         try:
-            if p and p.exists():
-                p.unlink()
+            if not p.exists() or not p.resolve().is_relative_to(wd):
+                continue
+            tdir.mkdir(parents=True, exist_ok=True)
+            dest = tdir / p.name
+            if dest.exists():
+                continue
+            p.rename(dest)
+            moved.append({"from": str(p), "to": str(dest)})
         except OSError:
-            pass
-    project_mod.delete_project(c.cfg.workdir, item.id)
+            continue
+    return moved
 
 
 @bp.post("/api/items/<item_id>/rename")
@@ -138,6 +188,8 @@ def _import_worker(c, raw_path: Path, filename: str, project_id: str = "") -> di
     item = c.register_item(item_id=item_id, wav=wav, preview=preview, name=stem,
                            kind=kind, source=str(raw_path),
                            project_id=project_id or None)
+    c.log.info("imported %s -> %s (%s, project=%s)", filename, item.id, kind,
+               item.project_id or "-")
     if subs_file:
         item.extra["subs_file"] = str(subs_file)
         c.store.persist(item)
@@ -265,7 +317,13 @@ def _denoise_worker(c, src_item: MediaItem) -> dict:
 def api_separate() -> object:
     c = ctx()
     item = c.store.require(request.get_json(force=True).get("item_id"))
-    tid = c.tasks.submit(_separate_worker, c, item, gpu=True)
+    # 提交期预路由（docs/HANDOVER-MAC-WORKER.md §4.3）：gpu 道已存在真实积压
+    # 或主机 GPU 高占用（route_separate 内双触发）且 Mac 可用 → 任务放 cpu 道
+    # （不排本机 GPU 队），起飞后即飞 Mac；执行期钩子会再做一次健康复核，
+    # Mac 中途失联仍全量回落本地。健康探测 ≤3s 且带 TTL 缓存、GPU 占用走后台
+    # 采样快照，都不会拖住 HTTP 线程。
+    _pre = remote_mod.route_separate(c.tasks.backlog("gpu")) is not None
+    tid = c.tasks.submit(_separate_worker, c, item, gpu=not _pre)
     return jsonify({"task_id": tid})
 
 
@@ -326,7 +384,10 @@ def api_transcribe() -> object:
         return jsonify({"error": "仅支持 medium / large-v3"}), 400
     if not segs:
         return jsonify({"error": "无片段"}), 400
-    tid = c.tasks.submit(_transcribe_worker, c, item, segs, model, gpu=True)
+    tid = c.tasks.submit(_transcribe_worker, c, item, segs, model, gpu=True,
+                         kind="transcribe",
+                         resume={"item_id": item.id, "segs": segs,
+                                 "model": model})
     return jsonify({"task_id": tid})
 
 
@@ -335,9 +396,9 @@ def _transcribe_worker(c, item: MediaItem, segs: list, model: str) -> dict:
     clips = [(float(s["start"]), float(s["end"])) for s in segs]
     texts = transcribe_mod.transcribe_clips_full(
         item.wav_path, clips, language="ja", model=model,
-        progress_cb=lambda p: c.tasks.update(tid, progress=p, message=f"transcribe {p*100:.0f}%"),
+        progress_cb=lambda p: c.tasks.update(tid, progress=p, message=f"转写 {p*100:.0f}%"),
         cancelled_cb=lambda: c.tasks.cancelled(tid),
-    )
+        cache=AsrCache(c.cfg.workdir), item_id=item.id)
     return {"texts": texts}
 
 
@@ -364,6 +425,7 @@ def api_dataset_export() -> object:
                 language=(s.get("language") or language),
                 speaker=(s.get("speaker") or speaker),
                 score=(float(s["q"]) if s.get("q") is not None else None),
+                locked=bool(s.get("locked")),
             )
             for s in clips
         ]

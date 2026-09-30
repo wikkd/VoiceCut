@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
+
+import pytest
 
 from app import gptsovits
 from app.dataset import DatasetSegment
@@ -71,27 +77,73 @@ def test_preprocess_steps_env(tmp_path: Path) -> None:
 
 def test_write_training_configs(tmp_path: Path) -> None:
     root = _fake_root(tmp_path)
-    (root / "TEMP" / "tmp_s1.yaml").write_text(
-        "train:\n  epochs: 15\n  exp_name: madoka\n  half_weights_save_dir: D:/old/GPT_weights_v2\n"
-        "data:\n  training_files: D:/old/logs/madoka/list.txt\n  exp_dir: D:/old/logs/madoka\n"
-        "output_dir: D:/old/logs/madoka/logs_s1_v2\n"
-        "train_semantic_path: D:/old/logs/madoka/6-name2semantic.tsv\n"
-        "train_phoneme_path: D:/old/logs/madoka/2-name2text.txt\n", encoding="utf-8")
-    (root / "TEMP" / "tmp_s2.json").write_text(json.dumps({
-        "name": "madoka",
-        "train": {"name": "madoka", "exp_dir": "D:/old",
-                  "save_weight_dir": "D:/old/SoVITS_weights_v2", "epochs": 8,
-                  "pretrained_s2G": "D:/p/s2G.pth"},
+    # 出厂配置是唯一模板来源；TEMP 里的旧产物必须被重新生成覆盖
+    (root / "GPT_SoVITS/configs/s1longer-v2.yaml").write_text(
+        "train:\n  epochs: 20\n  batch_size: 8\n  precision: 16-mixed\n", encoding="utf-8")
+    (root / "GPT_SoVITS/configs/s2.json").write_text(json.dumps({
+        "train": {"epochs": 100, "batch_size": 32},
+        "data": {}, "model": {},
     }), encoding="utf-8")
+    # S1 预训练 ckpt 按本机实际布局放在 gsv-v2final-pretrained/ 子目录
+    ckpt_dir = root / "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt").write_bytes(b"x")
+    for f in ("s2G2333k.pth", "s2D2333k.pth"):
+        (ckpt_dir / f).write_bytes(b"x")
+    (root / "TEMP" / "tmp_s1.yaml").write_text("train:\n  epochs: 999\n", encoding="utf-8")
+    (root / "TEMP" / "tmp_s2.json").write_text(json.dumps({"train": {"epochs": 999}}),
+                                               encoding="utf-8")
     settings = _settings(root)
     (root / "logs" / "exp1").mkdir(parents=True, exist_ok=True)
     gptsovits.write_training_configs(settings, "exp1", epochs_s1=5, epochs_s2=3)
     s1 = (root / "TEMP" / "tmp_s1.yaml").read_text(encoding="utf-8")
     assert "epochs: 5" in s1 and "exp_name: exp1" in s1
+    assert "lr: 0.0005" in s1                    # 微调压 LR（出厂 0.01 会打碎节奏先验）
+    assert "999" not in s1                                  # 旧产物不作模板
+    assert str(ckpt_dir / "s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt"
+               ).replace("\\", "/") in s1                   # 指向真实存在的 ckpt
     assert str(root / "logs" / "exp1" / "list.txt").replace("\\", "/") in s1
+    assert str(root / "GPT_weights_v2").replace("\\", "/") in s1
     s2 = json.loads((root / "TEMP" / "tmp_s2.json").read_text(encoding="utf-8"))
     assert s2["name"] == "exp1" and s2["train"]["epochs"] == 3
+    assert s2["train"]["gpu_numbers"] == "0"                # s2_train.py 无条件读
+    assert s2["train"]["batch_size"] == 16                  # 出厂 32 在 16GB 卡零余量
+    assert "pretrained_s2G" in s2["train"]
     assert str(root / "SoVITS_weights_v2").replace("\\", "/") in s2["train"]["save_weight_dir"]
+
+    # 断点目录必须预建：不建的话 s2_train 首次存盘 shutil.move 报 WinError 3
+    assert (root / "logs" / "exp1" / "logs_s2_v2").is_dir()
+    assert (root / "logs" / "exp1" / "logs_s1_v2").is_dir()
+
+
+def test_write_training_configs_batch_override(tmp_path: Path) -> None:
+    root = _fake_root(tmp_path)
+    (root / "GPT_SoVITS/configs/s1longer-v2.yaml").write_text(
+        "train:\n  epochs: 20\n", encoding="utf-8")
+    (root / "GPT_SoVITS/configs/s2.json").write_text(
+        json.dumps({"train": {"epochs": 100, "batch_size": 32}}), encoding="utf-8")
+    ckpt_dir = root / "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt").write_bytes(b"x")
+    for f in ("s2G2333k.pth", "s2D2333k.pth"):
+        (ckpt_dir / f).write_bytes(b"x")
+    settings = _settings(root)
+    (root / "logs" / "exp1").mkdir(parents=True, exist_ok=True)
+    gptsovits.write_training_configs(settings, "exp1", batch_s2=24)
+    s2 = json.loads((root / "TEMP" / "tmp_s2.json").read_text(encoding="utf-8"))
+    assert s2["train"]["batch_size"] == 24
+
+
+def test_write_training_configs_s1_ckpt_missing(tmp_path: Path) -> None:
+    """S1 ckpt 不在任何候选位置 → 配置阶段就报错（S2 开跑前），且错误里列出候选。"""
+    root = _fake_root(tmp_path)
+    (root / "GPT_SoVITS/configs/s1longer-v2.yaml").write_text(
+        "train:\n  epochs: 20\n", encoding="utf-8")
+    (root / "GPT_SoVITS/configs/s2.json").write_text("{}", encoding="utf-8")
+    settings = _settings(root)
+    (root / "logs" / "exp1").mkdir(parents=True, exist_ok=True)
+    with pytest.raises(RuntimeError, match="S1\(GPT\) 预训练"):
+        gptsovits.write_training_configs(settings, "exp1")
 
 
 def test_discover_weights(tmp_path: Path) -> None:
@@ -100,9 +152,38 @@ def test_discover_weights(tmp_path: Path) -> None:
     (root / "GPT_weights_v2" / "madoka-e5.ckpt").write_bytes(b"x")
     (root / "GPT_weights_v2" / "madoka-e10.ckpt").write_bytes(b"x")
     (root / "SoVITS_weights_v2" / "madoka_e8_s0_infer.pth").write_bytes(b"x")
+    (root / "SoVITS_weights_v2" / "madoka_e12_s440.pth").write_bytes(b"x")
     w = gptsovits.discover_weights(settings, "madoka")
     assert "madoka-e10.ckpt" in (w["gpt"] or "")
-    assert "madoka_e8_s0_infer.pth" in (w["sovits"] or "")
+    # v2 导出命名 {exp}_e{epoch}_s{steps}.pth（无 _infer 后缀）也要命中，
+    # 且按 epoch 取最新
+    assert "madoka_e12_s440.pth" in (w["sovits"] or "")
+
+
+def test_discover_weights_prefers_fresh_run_over_higher_epoch(tmp_path: Path) -> None:
+    """重训轮数变小：旧轮的 e40 留在目录里，刚训完的 e15 必须胜出。
+
+    只按 epoch 号挑会把上一轮的旧 e40 注册成本轮产物（实测事故：本轮 15 轮
+    训完，评估与试听吃的还是旧 40 轮权重）。mtime 新的才是「最近一次训练」。
+    """
+    root = _fake_root(tmp_path)
+    settings = _settings(root)
+    old = root / "GPT_weights_v2" / "madoka-e40.ckpt"
+    new = root / "GPT_weights_v2" / "madoka-e15.ckpt"
+    old.write_bytes(b"x")
+    new.write_bytes(b"x")
+    past = time.time() - 3600
+    os.utime(old, (past, past))
+    w = gptsovits.discover_weights(settings, "madoka")
+    assert "madoka-e15.ckpt" in (w["gpt"] or "")
+
+    old_s = root / "SoVITS_weights_v2" / "madoka_e40_s5600.pth"
+    new_s = root / "SoVITS_weights_v2" / "madoka_e15_s3495.pth"
+    old_s.write_bytes(b"x")
+    new_s.write_bytes(b"x")
+    os.utime(old_s, (past, past))
+    w = gptsovits.discover_weights(settings, "madoka")
+    assert "madoka_e15_s3495.pth" in (w["sovits"] or "")
 
 
 def test_build_dataset_val_holdout(sample_wav: Path, tmp_path: Path) -> None:
@@ -143,3 +224,290 @@ def test_training_api_endpoints(tmp_path: Path) -> None:
     assert r.get_json()["settings"]["api_port"] == 9999
     r = c.get("/api/training/weights")
     assert r.status_code == 200 and r.get_json() == []
+
+
+def test_training_status_follows_project_id(tmp_path: Path) -> None:
+    """角色池跟 project_id 走：训练页必须显示所传项目的角色（此前前端漏传，
+    后端回落默认项目 → 训练页角色目录与剪辑页角色池对不上）。"""
+    from app import project as pr
+    from app.config import AppConfig
+    from app.db import ensure_default_project, get_conn, insert_project
+    from app.server import create_app
+
+    cfg = AppConfig(workdir=tmp_path)
+    conn = get_conn(cfg.workdir)
+    default_pid = ensure_default_project(conn)   # created=now → 默认项目 = 最早创建
+    pid2 = "p-pooltest001"
+    import time as _time
+    # created 必须晚于默认项目，否则 ensure_default_project 会把 pid2 当默认
+    insert_project(conn, pid2, "第二项目", _time.time() + 100, _time.time() + 100, {})
+    pr.save_pool(cfg.workdir, pid2,
+                 [{"id": "r-2", "name": "乙", "color": "#123456"}])
+
+    app = create_app(cfg)
+    c = app.test_client()
+    j2 = c.get(f"/api/training/status?project_id={pid2}").get_json()
+    assert j2["project_id"] == pid2
+    assert [r["id"] for r in j2["roles"]] == ["r-2"]
+    assert j2["roles"][0]["name"] == "乙"
+    # 不带参数 → 默认项目（前端现在会显式传当前项目，此为兜底语义）
+    jd = c.get("/api/training/status").get_json()
+    assert jd["project_id"] == default_pid and jd["roles"] == []
+
+
+def test_training_role_items_filter_roundtrip(tmp_path: Path) -> None:
+    """训练素材筛选端点：保存排除清单 → 状态返回 → 池文件持久化（重跑可读）。"""
+    import time as _time
+
+    from app import project as pr
+    from app.config import AppConfig
+    from app.db import ensure_default_project, get_conn, insert_project
+    from app.server import create_app
+
+    cfg = AppConfig(workdir=tmp_path)
+    conn = get_conn(cfg.workdir)
+    ensure_default_project(conn)
+    pid2 = "p-pooltest002"
+    insert_project(conn, pid2, "筛选项目", _time.time() + 100, _time.time() + 100, {})
+    pr.save_pool(cfg.workdir, pid2,
+                 [{"id": "r-9", "name": "丙", "color": "#345678"}])
+
+    app = create_app(cfg)
+    c = app.test_client()
+    r = c.post("/api/training/roles/r-nope/items",
+               json={"project_id": pid2, "excluded": ["m-1"]})
+    assert r.status_code == 404    # 角色不存在
+
+    r = c.post("/api/training/roles/r-9/items",
+               json={"project_id": pid2, "excluded": ["m-a", "m-b"]})
+    assert r.status_code == 200 and r.get_json()["excluded"] == ["m-a", "m-b"]
+    j = c.get(f"/api/training/status?project_id={pid2}").get_json()
+    assert j["roles"][0]["excluded"] == ["m-a", "m-b"]
+    pool = pr.load_pool(cfg.workdir, pid2)
+    assert pool["characters"][0]["train_exclude"] == ["m-a", "m-b"]
+
+    c.post("/api/training/roles/r-9/items",
+           json={"project_id": pid2, "excluded": []})
+    pool = pr.load_pool(cfg.workdir, pid2)
+    assert pool["characters"][0]["train_exclude"] == []
+
+
+# ── GPT-SoVITS WebUI 快捷启动 ─────────────────────────────
+
+
+def test_webui_port_default_and_override(tmp_path: Path, monkeypatch) -> None:
+    s = _settings(tmp_path / "gpt")
+    assert gptsovits.webui_port(s) == gptsovits.WEBUI_PORT
+    s["webui_port"] = 9999
+    assert gptsovits.webui_port(s) == 9999
+    # 无句柄 + 端口无响应 → 未运行
+    monkeypatch.setattr(gptsovits, "_webui_proc", None)
+    assert gptsovits.webui_running(s) is False
+
+
+def test_start_webui_already_running(tmp_path: Path, monkeypatch) -> None:
+    """已在运行时 start_webui 直接返回地址，不得再起进程。"""
+    monkeypatch.setattr(gptsovits, "webui_running", lambda st: True)
+    r = gptsovits.start_webui(_settings(_fake_root(tmp_path)))
+    assert r == {"url": "http://127.0.0.1:9874/", "already": True, "ready": True}
+
+
+def test_stop_webui_without_handle(monkeypatch) -> None:
+    monkeypatch.setattr(gptsovits, "_webui_proc", None)
+    assert gptsovits.stop_webui() is False
+
+
+def test_training_status_exposes_webui(tmp_path: Path) -> None:
+    from app.config import AppConfig
+    from app.server import create_app
+
+    app = create_app(AppConfig(workdir=tmp_path))
+    j = app.test_client().get("/api/training/status").get_json()
+    assert set(j["webui"]) == {"running", "port", "url"}
+    assert j["webui"]["port"] == gptsovits.WEBUI_PORT
+
+
+# ── 预处理步骤子集 / is_half 覆盖（Mac 分流用） ────────────
+
+
+def test_run_preprocess_steps_subset(tmp_path: Path, monkeypatch) -> None:
+    """steps 子集只跑选中步骤（按步骤名首字符过滤）；is_half 覆盖进脚本环境。"""
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        gptsovits, "run_step",
+        lambda s, st, **kw: calls.append((st["name"][:1], st["env"]["is_half"])))
+    root = _fake_root(tmp_path)
+    (root / "logs" / "e1").mkdir(parents=True)   # merge 落盘目录
+    settings = _settings(root)
+
+    gptsovits.run_preprocess(settings, "e1", steps=("1",))
+    assert [c[0] for c in calls] == ["1"]
+    assert calls[0][1] == "True"                 # 缺省仍是 CUDA 半精度
+
+    calls.clear()
+    gptsovits.run_preprocess(settings, "e1", steps=("2", "3"), is_half="False")
+    assert [c[0] for c in calls] == ["2", "3"]   # Mac 分流：跳过步骤 1
+    assert all(c[1] == "False" for c in calls)   # MPS 无半精度 → fp32
+
+    calls.clear()
+    gptsovits.run_preprocess(settings, "e1")
+    assert [c[0] for c in calls] == ["1", "2", "3"]   # 缺省全三步
+
+
+def test_export_and_preprocess_fingerprints(tmp_path: Path) -> None:
+    """导出/预处理指纹：命中→跳过语义；文本/源/list/版本任一变化→失效。"""
+    root = _fake_root(tmp_path)
+    settings = _settings(root)
+    expd = root / "logs" / "exp1"
+    expd.mkdir(parents=True, exist_ok=True)
+    (expd / "001.wav").write_bytes(b"w1")
+    (expd / "list.txt").write_text(f"{expd}/001.wav|spk|ja|你好\n", encoding="utf-8")
+    segs = [DatasetSegment(start=0.0, end=1.0, text="你好",
+                           item_id="m1", language="ja")]
+    sources = {"m1": str(tmp_path / "src.wav")}   # 不存在的源 → 指纹仍确定
+    kw = dict(speaker="spk", language="ja")
+    sig = gptsovits.export_signature(settings, "exp1", segs, sources, **kw)
+    assert sig == gptsovits.export_signature(settings, "exp1", segs, sources, **kw)
+
+    # 导出：无 marker → 未命中；mark → 命中；list 引用的 wav 缺失 → 失效
+    assert not gptsovits.export_up_to_date(settings, "exp1", sig)
+    gptsovits.mark_export_done(settings, "exp1", sig, 1)
+    assert gptsovits.export_up_to_date(settings, "exp1", sig)
+    (expd / "001.wav").unlink()
+    assert not gptsovits.export_up_to_date(settings, "exp1", sig)
+
+    # 片段文本变化 → 导出指纹变化
+    segs2 = [DatasetSegment(start=0.0, end=1.0, text="变了",
+                            item_id="m1", language="ja")]
+    assert gptsovits.export_signature(settings, "exp1", segs2, sources, **kw) != sig
+
+    # 预处理：产物齐全 + list 未变 → 命中；list/版本变化 → 失效
+    (expd / "001.wav").write_bytes(b"w1")
+    for p in ("2-name2text.txt", "6-name2semantic.tsv"):
+        (expd / p).write_text("", encoding="utf-8")
+    for d in ("4-cnhubert", "5-wav32k"):
+        (expd / d).mkdir(exist_ok=True)
+    assert not gptsovits.preprocess_up_to_date(settings, "exp1")
+    gptsovits.mark_preprocess_done(settings, "exp1")
+    assert gptsovits.preprocess_up_to_date(settings, "exp1")
+    (expd / "list.txt").write_text(f"{expd}/001.wav|spk|ja|改了\n", encoding="utf-8")
+    assert not gptsovits.preprocess_up_to_date(settings, "exp1")
+    gptsovits.mark_preprocess_done(settings, "exp1")
+    assert not gptsovits.preprocess_up_to_date(
+        {**settings, "version": "v2Pro"}, "exp1")
+
+
+# ── 取消杀进程树 / 显存预检 ──────────────────────────────
+
+@pytest.mark.skipif(os.name != "nt", reason="taskkill /T 是 Windows 语义")
+def test_kill_tree_kills_grandchild(tmp_path: Path) -> None:
+    """取消训练必须连 mp.spawn 的孙进程一起杀：parent(python) → child(python)。"""
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(
+        "import subprocess, sys, time\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "print(c.pid, flush=True)\n"
+        "time.sleep(120)\n",
+        encoding="utf-8")
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script)],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        child_pid = int(parent.stdout.readline().strip())
+        gptsovits._kill_tree(parent)
+        parent.wait(timeout=15)
+        # 孙进程也应随之死亡（Windows 上 proc.kill() 做不到这一点）
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            probe = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {child_pid}"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if str(child_pid) not in (probe.stdout or ""):
+                break
+            time.sleep(0.5)
+        probe = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {child_pid}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        assert str(child_pid) not in (probe.stdout or ""), f"孙进程 {child_pid} 仍存活"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+
+
+def test_vram_preflight_blocks_when_low(monkeypatch) -> None:
+    monkeypatch.setattr(gptsovits, "_vram_free_mib", lambda: 4096)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="显存预检"):
+        gptsovits._check_vram_for_training("SoVITS(S2)")
+
+
+def test_vram_preflight_retries_then_passes(monkeypatch) -> None:
+    """前两次低于阈值（驱动未回收/瞬时占用），第三次恢复 → 放行。"""
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def fake_free() -> int:
+        calls["n"] += 1
+        return 4096 if calls["n"] < 3 else 20000
+
+    monkeypatch.setattr(gptsovits, "_vram_free_mib", fake_free)
+    gptsovits._check_vram_for_training("SoVITS(S2)")
+    assert calls["n"] == 3
+
+
+def test_vram_preflight_skips_when_unknown(monkeypatch) -> None:
+    monkeypatch.setattr(gptsovits, "_vram_free_mib", lambda: None)
+    gptsovits._check_vram_for_training("GPT(S1)")  # 不抛即过
+
+
+def test_v2proplus_pretrained_mapping(tmp_path: Path) -> None:
+    """v2ProPlus：S1 用 s1v3.ckpt，S2 用 v2Pro/ 子目录模型，权重目录切换。"""
+    root = _fake_root(tmp_path)
+    (root / "GPT_SoVITS/configs/s1longer-v2.yaml").write_text(
+        "train:\n  epochs: 20\n", encoding="utf-8")
+    (root / "GPT_SoVITS/configs/s2.json").write_text(
+        json.dumps({"train": {"epochs": 100, "batch_size": 32}}), encoding="utf-8")
+    base = root / "GPT_SoVITS/pretrained_models"
+    (base / "s1v3.ckpt").write_bytes(b"x")
+    pro = base / "v2Pro"
+    pro.mkdir(parents=True, exist_ok=True)
+    for f in ("s2Gv2ProPlus.pth", "s2Dv2ProPlus.pth"):
+        (pro / f).write_bytes(b"x")
+    settings = _settings(root)
+    settings["version"] = "v2ProPlus"
+    (root / "logs" / "exp1").mkdir(parents=True, exist_ok=True)
+    s1p, s2p = gptsovits.write_training_configs(settings, "exp1", epochs_s2=3)
+    s1 = Path(s1p).read_text(encoding="utf-8")
+    s2 = json.loads(Path(s2p).read_text(encoding="utf-8"))
+    assert "s1v3.ckpt" in s1
+    assert "v2Pro/s2Gv2ProPlus.pth" in s2["train"]["pretrained_s2G"].replace("\\", "/")
+    assert "v2Pro/s2Dv2ProPlus.pth" in s2["train"]["pretrained_s2D"].replace("\\", "/")
+    assert "SoVITS_weights_v2ProPlus" in s2["train"]["save_weight_dir"]
+    assert "GPT_weights_v2ProPlus" in s1
+    w = gptsovits.discover_weights(settings, "exp1")
+    assert w == {"gpt": None, "sovits": None}  # 目录按版本解析，不报错
+
+
+def test_preprocess_steps_v2pro_has_sv(tmp_path: Path) -> None:
+    """v2ProPlus 的预处理步骤含「4-说话人嵌入」；v2 没有。"""
+    root = _fake_root(tmp_path)
+    settings = _settings(root)
+    names_v2 = [st["name"] for st in gptsovits.preprocess_steps(settings, "e1")]
+    assert all(not n.startswith("4-") for n in names_v2)
+    settings_pro = {**settings, "version": "v2ProPlus"}
+    names_pro = [st["name"] for st in gptsovits.preprocess_steps(settings_pro, "e1", version="v2ProPlus")]
+    assert any(n.startswith("4-") for n in names_pro)
+    sv_step = next(st for st in gptsovits.preprocess_steps(settings_pro, "e1", version="v2ProPlus")
+                   if st["name"].startswith("4-"))
+    assert "2-get-sv.py" in sv_step["script"]
+    assert "sv_path" in sv_step["env"]
+
+
+def test_settings_whitelist_version_and_batch(tmp_path: Path) -> None:
+    gptsovits.save_settings(tmp_path, {"version": "v2ProPlus", "batch_s2": 24})
+    merged = gptsovits.load_settings(tmp_path)
+    assert merged["version"] == "v2ProPlus"
+    assert merged["batch_s2"] == 24

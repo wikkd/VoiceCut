@@ -6,6 +6,7 @@ Single file per workdir: workdir/voicecut.db (WAL mode, stdlib sqlite3).
                  base64 ``embedding`` + ``emb_count`` representative voiceprint).
 - items        : media item metadata; ``extra`` is a JSON blob (peaks, subs_file, ...).
 - item_projects: per-item segments / speaker_segments (JSON blob).
+- seg_embeddings: per-range speaker voiceprint cache (see app/emb_cache.py).
 
 v1 -> v2 migration (idempotent, runs at first connect): the old per-item
 ``projects`` table (item_id -> data) is renamed to ``item_projects``; its
@@ -21,6 +22,7 @@ preview/srt share the wav base name.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -59,18 +61,59 @@ CREATE TABLE IF NOT EXISTS item_projects (
     segments TEXT NOT NULL DEFAULT '[]',
     speaker_segments TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS seg_embeddings (
+    item_id   TEXT NOT NULL,
+    t_start   REAL NOT NULL,
+    t_end     REAL NOT NULL,
+    model     TEXT NOT NULL,
+    sig_mtime INTEGER NOT NULL,
+    sig_size  INTEGER NOT NULL,
+    emb       BLOB NOT NULL,
+    created   REAL NOT NULL,
+    PRIMARY KEY (item_id, t_start, t_end, model)
+);
+CREATE TABLE IF NOT EXISTS asr_cache (
+    item_id   TEXT NOT NULL,
+    model     TEXT NOT NULL,
+    language  TEXT NOT NULL,
+    task      TEXT NOT NULL,
+    kind      TEXT NOT NULL,
+    sig_mtime INTEGER NOT NULL,
+    sig_size  INTEGER NOT NULL,
+    payload   TEXT NOT NULL,
+    created   REAL NOT NULL,
+    PRIMARY KEY (item_id, model, language, task, kind)
+);
+CREATE TABLE IF NOT EXISTS deleted_items (
+    item_id          TEXT PRIMARY KEY,
+    payload          TEXT NOT NULL,
+    project_snapshot TEXT,
+    files            TEXT NOT NULL DEFAULT '[]',
+    deleted_at       REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS training_runs (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    exp     TEXT NOT NULL,
+    time    REAL NOT NULL,
+    samples INTEGER,
+    cer     REAL,
+    sim     REAL,
+    detail  TEXT
+);
 CREATE TABLE IF NOT EXISTS tasks (
-    id         TEXT PRIMARY KEY,
-    kind       TEXT NOT NULL DEFAULT '',
-    status     TEXT NOT NULL DEFAULT 'pending',
-    progress   REAL NOT NULL DEFAULT 0,
-    message    TEXT,
-    error      TEXT,
-    result     TEXT,
-    depends_on TEXT,
-    created    REAL NOT NULL,
-    started    REAL,
-    finished   REAL
+    id          TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    progress    REAL NOT NULL DEFAULT 0,
+    message     TEXT,
+    error       TEXT,
+    result      TEXT,
+    depends_on  TEXT,
+    created     REAL NOT NULL,
+    started     REAL,
+    finished    REAL,
+    resume_json TEXT,
+    lane        TEXT
 );
 """
 
@@ -107,6 +150,8 @@ def get_conn(workdir: str | Path) -> sqlite3.Connection:
             conn = _connect(key)
             _conns[key] = conn
             _init_db(Path(key), conn)
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                backup_db(key)  # 进程首连 = 服务启动时机，滚动备份一次
         return conn
 
 
@@ -116,6 +161,10 @@ def _connect(key: str) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    # WAL + NORMAL 是 SQLite 官方推荐档：commit 不再逐次 fsync（Windows 单次
+    # ~2ms 且握着全局写锁），进程崩溃不丢任何已提交事务；只有整机断电/OS 崩溃
+    # 才可能丢最后一次 checkpoint 后的写入——任务状态本就有 interrupted 恢复兜底。
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     with _db_lock:
         conn.executescript(SCHEMA)
@@ -128,6 +177,9 @@ def _init_db(workdir: Path, conn: sqlite3.Connection) -> None:
     with _db_lock:
         _migrate_v1(conn)
         _migrate_v2(conn)
+        _migrate_v3(conn)
+        _migrate_v4(conn)
+        _migrate_v5(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_project ON items(project_id)")
         conn.commit()
         ensure_default_project(conn)
@@ -218,6 +270,56 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "UPDATE item_projects SET segments=?, speaker_segments=? WHERE item_id=?",
                 (new_seg, new_spk, r["item_id"]))
+    conn.commit()
+
+
+def _migrate_v3(conn: sqlite3.Connection) -> None:
+    """v3 -> v4: tasks 表增 resume_json 列（任务自动恢复的重跑载荷）。
+
+    幂等：列已存在跳过。旧库 ALTER 补列后历史行为 NULL ≡ 不可恢复，与语义一致。
+    """
+    if "tasks" not in _table_names(conn):
+        return  # 全新库：SCHEMA 已含该列
+    if "resume_json" not in _table_cols(conn, "tasks"):
+        conn.execute("ALTER TABLE tasks ADD COLUMN resume_json TEXT")
+        conn.commit()
+
+
+def _migrate_v4(conn: sqlite3.Connection) -> None:
+    """v4 -> v5: tasks 表增 lane 列（任务实际执行道，供远程路由统计积压）。
+
+    幂等：列已存在跳过。历史行 lane 为 NULL ≡「未记录」，backlog 统计自然忽略。
+    """
+    if "tasks" not in _table_names(conn):
+        return  # 全新库：SCHEMA 已含该列
+    if "lane" not in _table_cols(conn, "tasks"):
+        conn.execute("ALTER TABLE tasks ADD COLUMN lane TEXT")
+        conn.commit()
+
+
+def _migrate_v5(conn: sqlite3.Connection) -> None:
+    """v5 -> v6: 实验血缘——training_runs.meta 列 + weight_registry 表。
+
+    meta：数据指纹/超参快照/权重路径/git rev/训练时长（JSON），让「这版模型
+    吃了什么、怎么训的」可回溯；weight_registry：ckpt 文件 ↔ epoch ↔ 评估
+    指标 ↔ 是否推荐版的关联（此前只靠文件名约定）。幂等：列/表已存在跳过。
+    """
+    if "training_runs" in _table_names(conn) and \
+            "meta" not in _table_cols(conn, "training_runs"):
+        conn.execute("ALTER TABLE training_runs ADD COLUMN meta TEXT")
+        conn.commit()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS weight_registry (
+            path        TEXT PRIMARY KEY,
+            exp         TEXT NOT NULL,
+            kind        TEXT NOT NULL,          -- 'gpt' | 'sovits'
+            epoch       INTEGER,
+            cer_med     REAL,
+            sim         REAL,
+            mos         REAL,
+            is_best     INTEGER NOT NULL DEFAULT 0,
+            registered  REAL NOT NULL
+        )""")
     conn.commit()
 
 
@@ -369,7 +471,204 @@ def delete_item_row(conn: sqlite3.Connection, item_id: str) -> None:
     with _db_lock:
         conn.execute("DELETE FROM items WHERE id=?", (item_id,))
         conn.execute("DELETE FROM item_projects WHERE item_id=?", (item_id,))
+        conn.execute("DELETE FROM seg_embeddings WHERE item_id=?", (item_id,))
+        conn.execute("DELETE FROM asr_cache WHERE item_id=?", (item_id,))
         conn.commit()
+
+
+# ---- 回收站（可撤销删除）----------------------------------------
+# 删除 = 快照进 deleted_items + 文件移到 workdir/trash/<item_id>/；
+# 撤销 = 文件移回 + 快照重插；超期（默认 14 天）启动时清理。崩溃窗口的
+# 失败模式与旧行为同级（孤儿文件/缺行），由孤儿清扫兜底。
+
+def trash_item(conn: sqlite3.Connection, item_row: dict, files: list[dict],
+               deleted_at: float) -> None:
+    """把素材快照进回收站并删除主行（同一事务）。
+
+    ``item_row`` 为 items 表整行（含 extra JSON），``files`` 为
+    ``[{"from": 原路径, "to": 回收站路径}]``；item_projects 行在事务内读取
+    一并快照，声纹/转写缓存不快照（可再生，restore 后首次重算）。
+    """
+    with _db_lock:
+        proj = conn.execute(
+            "SELECT data, segments, speaker_segments FROM item_projects"
+            " WHERE item_id=?", (item_row["id"],)).fetchone()
+        conn.execute(
+            "INSERT OR REPLACE INTO deleted_items"
+            " (item_id, payload, project_snapshot, files, deleted_at)"
+            " VALUES (?,?,?,?,?)",
+            (item_row["id"], json.dumps(item_row, ensure_ascii=False),
+             json.dumps(dict(proj), ensure_ascii=False) if proj else None,
+             json.dumps(files, ensure_ascii=False), deleted_at))
+        conn.execute("DELETE FROM items WHERE id=?", (item_row["id"],))
+        conn.execute("DELETE FROM item_projects WHERE item_id=?",
+                     (item_row["id"],))
+        conn.execute("DELETE FROM seg_embeddings WHERE item_id=?",
+                     (item_row["id"],))
+        conn.execute("DELETE FROM asr_cache WHERE item_id=?", (item_row["id"],))
+        conn.commit()
+
+
+def trash_files(conn: sqlite3.Connection, item_id: str) -> dict | None:
+    """只读：取回收站里该素材的文件映射（不改变任何状态）。
+
+    restore 端点先用它移回文件，再调 ``restore_item``（真正重插主行）——
+    ``restore_item`` 会删回收站行，不能调两次。
+    """
+    with _db_lock:
+        row = conn.execute(
+            "SELECT files FROM deleted_items WHERE item_id=?",
+            (item_id,)).fetchone()
+        return json.loads(row["files"]) if row else None
+
+
+def restore_item(conn: sqlite3.Connection, item_id: str) -> dict | None:
+    """从回收站取快照并重插主行；返回 files 映射（调用方先移回文件）。
+
+    返回 None 表示回收站中没有该素材。恢复后声纹/转写缓存为空，属首次重算。
+    """
+    with _db_lock:
+        row = conn.execute(
+            "SELECT payload, project_snapshot, files FROM deleted_items"
+            " WHERE item_id=?", (item_id,)).fetchone()
+        if row is None:
+            return None
+        item_row = json.loads(row["payload"])
+        conn.execute(
+            "INSERT OR REPLACE INTO items (%s) VALUES (%s)"
+            % (",".join(_ITEM_COLS), ",".join(":" + c for c in _ITEM_COLS)),
+            {c: item_row.get(c) for c in _ITEM_COLS})
+        if row["project_snapshot"]:
+            proj = json.loads(row["project_snapshot"])
+            conn.execute(
+                "INSERT OR REPLACE INTO item_projects"
+                " (item_id, data, segments, speaker_segments) VALUES (?,?,?,?)",
+                (item_id, proj.get("data") or "{}", proj.get("segments") or "[]",
+                 proj.get("speaker_segments") or "[]"))
+        conn.execute("DELETE FROM deleted_items WHERE item_id=?", (item_id,))
+        conn.commit()
+        return json.loads(row["files"])
+
+
+def purge_trash(conn: sqlite3.Connection, older_than: float) -> list[str]:
+    """删除超期回收站行，返回对应 item_id 列表（调用方负责删文件目录）。"""
+    with _db_lock:
+        rows = conn.execute(
+            "SELECT item_id FROM deleted_items WHERE deleted_at < ?",
+            (older_than,)).fetchall()
+        for r in rows:
+            conn.execute("DELETE FROM deleted_items WHERE item_id=?",
+                         (r["item_id"],))
+        conn.commit()
+    return [r["item_id"] for r in rows]
+
+
+def insert_training_run(conn: sqlite3.Connection, exp: str, samples: int,
+                        cer: float | None, sim: float | None,
+                        detail: str | None, meta: str | None = None) -> None:
+    """记录一次训练后评估（train_eval.run_eval 的结果）。
+
+    ``meta``：实验血缘 JSON（数据指纹/超参快照/权重路径/git rev/训练时长）。
+    """
+    with _db_lock:
+        conn.execute(
+            "INSERT INTO training_runs (exp, time, samples, cer, sim, detail, meta)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (exp, time.time(), samples, cer, sim, detail, meta))
+        conn.commit()
+
+
+def register_weight(conn: sqlite3.Connection, path: str, exp: str, kind: str,
+                    epoch: int | None = None, cer_med: float | None = None,
+                    sim: float | None = None, mos: float | None = None,
+                    is_best: bool = False) -> None:
+    """登记一个权重文件（weight_registry）：评估指标与 best 标记挂在文件上。
+
+    同 path 重复登记 = 更新评估指标/标记（幂等）；标记新 best 前清除同 exp
+    旧 best（同一 exp 只有一个推荐版）。
+    """
+    with _db_lock:
+        if is_best:
+            conn.execute("UPDATE weight_registry SET is_best=0 WHERE exp=? AND kind=?",
+                         (exp, kind))
+        conn.execute(
+            "INSERT INTO weight_registry (path, exp, kind, epoch, cer_med, sim,"
+            " mos, is_best, registered) VALUES (?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(path) DO UPDATE SET cer_med=excluded.cer_med,"
+            " sim=excluded.sim, mos=excluded.mos, is_best=excluded.is_best",
+            (path, exp, kind, epoch, cer_med, sim, mos,
+             1 if is_best else 0, time.time()))
+        conn.commit()
+
+
+def get_best_weight(conn: sqlite3.Connection, exp: str,
+                    kind: str | None = None) -> dict | None:
+    """推荐版权重（is_best=1）；无则 None。"""
+    q = "SELECT * FROM weight_registry WHERE exp=? AND is_best=1"
+    args: list = [exp]
+    if kind:
+        q += " AND kind=?"
+        args.append(kind)
+    row = conn.execute(q + " ORDER BY registered DESC LIMIT 1", args).fetchone()
+    return dict(row) if row else None
+
+
+def backup_db(workdir: str | Path, keep: int = 5) -> Path | None:
+    """滚动备份 voicecut.db 到 workdir/backups/（sqlite backup API，一致性快照）。
+
+    进程首次 get_conn 时调用（= 每次服务启动备份一次）；pytest 环境跳过
+    （见 get_conn）。保留最近 ``keep`` 份。
+    """
+    src = _conns.get(str(Path(workdir).resolve()))
+    if src is None:
+        return None
+    bdir = Path(workdir) / "backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    dest = bdir / f"voicecut-{time.strftime('%Y%m%d-%H%M%S')}.db"
+    try:
+        dst = sqlite3.connect(str(dest))
+        with _db_lock:
+            src.backup(dst)
+        dst.close()
+    except sqlite3.Error:
+        return None
+    backups = sorted(bdir.glob("voicecut-*.db"))
+    for old in backups[:-keep]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return dest
+
+
+def cleanup_orphan_files(workdir: str | Path, min_age: float = 3600.0) -> list[Path]:
+    """清扫 workdir/items 下不被任何素材行引用的孤儿 wav（mtime 超过 min_age）。
+
+    针对「register 前写盘后异常」等历史残留；min_age 避免误删正在导入、
+    尚未登记的新文件。返回已删除的文件列表。
+    """
+    conn = get_conn(workdir)
+    known: set[str] = set()
+    for r in exec_query(conn, "SELECT wav_path, preview_mp4, source FROM items"):
+        for v in (r["wav_path"], r["preview_mp4"], r["source"]):
+            if v:
+                known.add(str(Path(v).resolve()).lower())
+    removed: list[Path] = []
+    items_dir = Path(workdir) / "items"
+    if not items_dir.exists():
+        return removed
+    now = time.time()
+    for p in items_dir.glob("*.wav"):
+        if str(p.resolve()).lower() in known:
+            continue
+        try:
+            if now - p.stat().st_mtime < min_age:
+                continue
+            p.unlink()
+            removed.append(p)
+        except OSError:
+            continue
+    return removed
 
 
 # ---- item_projects (per-item snapshots) -------------------------

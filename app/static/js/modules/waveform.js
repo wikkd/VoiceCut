@@ -5,7 +5,7 @@ export function createWaveform(ctx) {
   const { $, api, ico, fmtT, fmtDur, fmtSel, clampN, SEEK_STEP, toast, state,
           WaveSurfer, Timeline, Regions, Minimap,
           renderMediaList, loadProject, saveProjectNow, savePoolNow,
-          renderSegments, subtitles, auditionFocus } = ctx;
+          renderSegments, subtitles, auditionFocus, rememberLastItem } = ctx;
 
   // ── Region 创建守卫 ──────────────────────────────────
   // 程序创建的 region（时间轴拖选 / Ctrl 多选 / 键盘快记 / 字幕高亮）统一走 progAddRegion，
@@ -75,6 +75,7 @@ export function createWaveform(ctx) {
     state.currentItem = item;
     state.speakerSegs = state.speakerSegsByItem.get(item.id) || [];
     renderMediaList();
+    if (state.currentProject) rememberLastItem(state.currentProject.id, item.id);   // 打卡：记住该项目最后工作的素材
 
     // 视频预览
     const vp = $("#video-panel"), v = $("#video-preview");
@@ -109,6 +110,7 @@ export function createWaveform(ctx) {
     }
   }
 
+  let _sharedAudio = null;   // 复用的 <audio>（外部媒体模式）：整页生命周期只建一个
   function loadWavesurfer(item, peaks) {
     if (state.ws) { try { state.ws.destroy(); } catch (e) {} state.ws = null; }
     state.selection = null; state.selectionRegion = null;
@@ -136,6 +138,16 @@ export function createWaveform(ctx) {
       cursorColor: "#ffd166",
       cursorWidth: 1,
       backend: "MediaElement",
+      // 波形渲染只吃 peaks，音频数据只在真正播放时才需要——preload=metadata
+      // 阻止浏览器默认把整条 wav（长素材数百 MB）灌进媒体缓存。切素材频繁时
+      // 这份缓存就是 Chrome 媒体管道里最大的一块内存。
+      // 复用同一个 <audio> 元素（外部媒体模式）：destroy 不再逐次新建/遗弃
+      // detached 媒体元素，浏览器媒体缓存里永远只有当前素材一份。
+      media: (_sharedAudio ||= (() => {
+        const a = document.createElement("audio");
+        a.preload = "metadata";
+        return a;
+      })()),
       url: item.audio_url,
       peaks: (peaks && peaks.length ? peaks.map((p) => Math.max(Math.abs(p[0]), Math.abs(p[1]))) : undefined),
       duration: item.duration,
@@ -511,13 +523,25 @@ export function createWaveform(ctx) {
   }
 
   // 缩放
+  // zoom 上限按素材时长动态封顶：zoom = px/秒，上限 200 对 3.5h 素材意味着
+  // 2.5M px 的滚动宽度——渲染器为覆盖可视区要反复创建/销毁 8000px 宽的大
+  // canvas（GPU 纹理分配风暴），时间轴还要为每一秒克隆一个 notch 节点。显存
+  // 被训练占满时（15.7/16.3GB），Chrome GPU 进程分配失败直接把标签页打崩
+  // （STATUS_BREAKPOINT）。把总滚动宽度限制在 ~80k px（≈3 个 8k canvas 覆盖
+  // 一屏的 33 倍），缩放深度对任何时长素材都封在安全范围内。
+  const ZOOM_TOTAL_PX_CAP = 80000;
+  function zoomCapFor(dur) {
+    if (!dur || dur <= 0) return 200;
+    return Math.max(4, Math.min(200, Math.floor(ZOOM_TOTAL_PX_CAP / dur)));
+  }
   function zoomSet(lv) {
     if (!state.ws) return;
-    state.zoomLevel = Math.max(0, Math.min(200, lv));
+    const cap = zoomCapFor(state.currentItem ? state.currentItem.duration : 0);
+    state.zoomLevel = Math.max(0, Math.min(cap, lv));
     state.ws.zoom(state.zoomLevel);
   }
-  function zoomIn() { zoomSet(state.zoomLevel <= 0 ? 1 : state.zoomLevel * 1.5); }
-  function zoomOut() { zoomSet(state.zoomLevel <= 1 ? 0 : state.zoomLevel / 1.5); }
+  function zoomIn() { zoomSet(state.zoomLevel <= 0 ? 1 : state.zoomLevel * 1.25); }
+  function zoomOut() { zoomSet(state.zoomLevel <= 1 ? 0 : state.zoomLevel / 1.25); }
   // 把工作选区设为指定区间（片段行点击 / 字幕「选区」按钮共用入口）：
   // 单一蓝色选区（整体不可拖走、两端可 ↔ 拉伸），替换旧选区与多选标记。
   function setSelection(start, end) {
@@ -559,10 +583,15 @@ export function createWaveform(ctx) {
   }
   // 屏蔽 Ctrl+滚轮 页面缩放，改为时间轴缩放
   function bindZoomWheel() {
+    let wheelTimer = 0;
     window.addEventListener("wheel", (e) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
       if (!state.ws) return;
+      // 连滚多格只触发一次重渲染：每格 1.25× 全画布重绘，无节流时一次手势
+      // 能连打十几次全量渲染（canvas 分配风暴的另一半）。
+      if (wheelTimer) return;
+      wheelTimer = setTimeout(() => { wheelTimer = 0; }, 120);
       if (e.deltaY < 0) zoomIn(); else zoomOut();
     }, { passive: false });
   }

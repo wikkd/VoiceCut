@@ -154,6 +154,24 @@ def score_clip_wav(wav_path, start: float, end: float) -> dict:
     return score_clip_data(data[s:e], sr)
 
 
+def score_wav_windows(wav_path, windows: list[tuple[float, float]]) -> list[float]:
+    """逐窗口流式打分，返回与 ``windows`` 对齐的 q 列表（口径与 score_clip_data 一致）。
+
+    走 ``read_wav_windows`` 流式解码——整文件不进内存（质检门长素材评分
+    的内存峰值由此从 O(全长) 降到 O(窗口)）；空窗口同样落到 score_clip_data
+    的短音频分支（q=0.0），与旧的全量切片路径逐值一致。
+    """
+    import soundfile as sf
+
+    from app.audio_ops import read_wav_windows
+
+    if not windows:
+        return []
+    datas = read_wav_windows(wav_path, windows)
+    sr = sf.info(str(wav_path)).samplerate
+    return [float(score_clip_data(d, sr)["q"]) for d in datas]
+
+
 def score_band(q: float | None) -> str:
     """分数档位：优 / 良 / 差（前端展示与导出过滤用）。"""
     if q is None:

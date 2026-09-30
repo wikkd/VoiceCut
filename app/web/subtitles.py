@@ -7,6 +7,7 @@ from flask import Blueprint, current_app, jsonify, request
 
 from app import subtitles as subtitles_mod
 from app import transcribe as transcribe_mod
+from app.asr_cache import AsrCache
 from app.media_store import MediaItem
 
 bp = Blueprint("subtitles", __name__)
@@ -53,7 +54,9 @@ def api_subtitles_generate(item_id: str) -> object:
     model = (body.get("model") or "medium").lower()
     if model not in ("tiny", "base", "small", "medium", "large-v3"):
         return jsonify({"error": "未知模型"}), 400
-    tid = c.tasks.submit(_subs_generate_worker, c, item, model, gpu=True)
+    tid = c.tasks.submit(_subs_generate_worker, c, item, model, gpu=True,
+                         kind="subs",
+                         resume={"item_id": item.id, "model": model})
     return jsonify({"task_id": tid})
 
 
@@ -63,6 +66,7 @@ def _subs_generate_worker(c, item: MediaItem, model: str) -> dict:
         item.wav_path, language="ja", model=model,
         progress_cb=lambda p: c.tasks.update(tid, progress=p,
                                              message=f"识别中 {p*100:.0f}%"),
+        cache=AsrCache(c.cfg.workdir), item_id=item.id,
     )
     if subs:
         subs_dir = c.cfg.workdir / "subs"

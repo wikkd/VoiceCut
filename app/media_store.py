@@ -123,6 +123,29 @@ class MediaStore:
             self._items.pop(item_id, None)
             db.delete_item_row(self._conn, item_id)  # cascades projects
 
+    def remove_to_trash(self, item_id: str, files: list[dict]) -> None:
+        """删除素材并快照进回收站（files: [{"from": 原路径, "to": 回收站路径}]）。
+
+        声纹/转写缓存一并清除（可再生）；调用方负责先把文件移进回收站目录。
+        """
+        with self._lock:
+            item = self._items.pop(item_id, None)
+            if item is None:
+                raise KeyError(f"item not found: {item_id}")
+            db.trash_item(self._conn, _to_row(item), files, time.time())
+
+    def restore_from_db(self, item_id: str) -> bool:
+        """从回收站快照重插素材（文件已由调用方移回原位）。"""
+        with self._lock:
+            files = db.restore_item(self._conn, item_id)
+            if files is None:
+                return False
+            row = db.exec_query(
+                self._conn, "SELECT * FROM items WHERE id=?", (item_id,))[0]
+            item = _from_row(row)
+            self._items[item_id] = item
+            return True
+
     def persist(self, item: MediaItem) -> None:
         """Commit in-place mutations (extra / name changes)."""
         with self._lock:

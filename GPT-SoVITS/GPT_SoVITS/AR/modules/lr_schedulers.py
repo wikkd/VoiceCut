@@ -38,8 +38,7 @@ class WarmupCosineLRSchedule(torch.optim.lr_scheduler._LRScheduler):
     def set_lr(self, lr):
         self._last_lr = [g["lr"] for g in self.optimizer.param_groups]
         for g in self.optimizer.param_groups:
-            # g['lr'] = lr
-            g["lr"] = self.end_lr  ###锁定用线性
+            g["lr"] = lr
 
     def step(self):
         if self._current_step < self.warmup_steps:
@@ -55,9 +54,8 @@ class WarmupCosineLRSchedule(torch.optim.lr_scheduler._LRScheduler):
             coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
             lr = self.end_lr + coeff * (self.peak_lr - self.end_lr)
 
-        self.lr = lr = self.end_lr = 0.002  ###锁定用线性###不听话，直接锁定！
-        self.set_lr(lr)
         self.lr = lr
+        self.set_lr(lr)
         self._current_step += 1
         return self.lr
 

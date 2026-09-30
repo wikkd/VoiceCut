@@ -24,6 +24,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 from app.audio_ops import normalize_loudness, validate_dataset_clip
 from app.ffmpeg_util import export_segment, export_segment_trimmed
@@ -42,6 +43,7 @@ class DatasetSegment:
     speaker: str = "speaker"
     note: str = ""                      # subjective tag: clean / bgm / reverb
     score: float | None = None          # 人声清晰度分 (0~100, voice_quality)
+    locked: bool = False                # 人工锁定：绕过 min_score（人工确认优先于机器分）
     ok: bool | None = None              # validation result (filled on export)
     issues: list[str] = field(default_factory=list)
 
@@ -88,7 +90,10 @@ def _build_work(out_dir: Path, groups: dict, order: list, *, per_speaker: bool,
             if seg.end - seg.start < min_dur:
                 skipped.append({"reason": f"片段过短(<{min_dur:.1f}s)", "seg": seg})
                 continue
-            if min_score > 0 and seg.score is not None and seg.score < min_score:
+            # locked = 用户听过、人工确认过 → 机器分数不再拦（第4集人工精选
+            # 评分中位仅 85.6，若无此豁免会被 min_score=85 砍掉一半精选成果）
+            if (min_score > 0 and not seg.locked and seg.score is not None
+                    and seg.score < min_score):
                 skipped.append({"reason": f"清晰度过低({seg.score:.0f}分)", "seg": seg})
                 continue
             is_val = bool(val_dir) and bool(val_n) and ((gi + 1) % val_n == 0)
@@ -125,6 +130,21 @@ def _export_one_clip(src_fn, out_dir: Path, sample_rate: int, trim: bool,
     check = validate_dataset_clip(final, min_dur=1.0, max_dur=15.0)
     seg.ok = check["ok"]
     seg.issues = check["issues"]
+    if not check["ok"]:
+        # 校验不通过（过长>15s / 过短 / 静音占比过高 / 削波）→ 不写入训练集。
+        # 此前只记录不拦截，坏片段会直接进 list.txt 参与训练。
+        for tmp in target_dir.glob(f".tmp_*_{cnt:03d}.wav"):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        return {
+            "index": cnt, "ok": False, "issues": seg.issues,
+            "duration": check["duration"], "speaker": key,
+            "sub": "val" if is_val else "train",
+            "start": round(seg.start, 3), "end": round(seg.end, 3),
+            "text": seg.text.strip(), "language": seg.language or language,
+        }
 
     shutil.move(str(final), str(wav_path))
     txt_path.write_text(seg.text.strip() + "\n", encoding="utf-8")
@@ -158,21 +178,22 @@ def _run_export(src_fn, out_dir: Path, items: list, skipped_count: int,
     def _progress(done: int) -> None:
         if tasks and task_id:
             tasks.update(task_id, progress=done / total if total else 1.0,
-                         message=f"dataset export {done}/{total}")
+                         message=f"导出数据集 {done}/{total}")
 
     if workers <= 1 or len(items) == 1:
         done = skipped_count
+        results = []
         for item in items:
             if tasks and task_id and tasks.cancelled(task_id):
                 raise TaskCancelled()
             done += 1
             _progress(done)
-            _export_one_clip(src_fn, out_dir, sample_rate, trim, normalize,
-                             language, item)
+            results.append(_export_one_clip(src_fn, out_dir, sample_rate, trim,
+                                            normalize, language, item))
         if tasks and task_id:
-            tasks.update(task_id, progress=1.0, message="dataset export done")
-        return [_export_one_clip(src_fn, out_dir, sample_rate, trim, normalize,
-                                 language, it) for it in items]
+            tasks.update(task_id, progress=1.0, message="导出数据集完成")
+        # 此前这里每个片段会被导出两遍（进度循环丢结果、返回值再来一遍）
+        return results
 
     results: dict[int, dict] = {}
     done = skipped_count
@@ -193,7 +214,7 @@ def _run_export(src_fn, out_dir: Path, items: list, skipped_count: int,
         # on cancel/error, drop not-yet-started tasks promptly; running ones finish
         ex.shutdown(wait=False, cancel_futures=True)
     if tasks and task_id:
-        tasks.update(task_id, progress=1.0, message="dataset export done")
+        tasks.update(task_id, progress=1.0, message="导出数据集完成")
     return [results[i] for i in sorted(results)]
 
 
@@ -266,11 +287,18 @@ def export_dataset(
     items, skipped = _build_work(out_dir, groups, order,
                                  per_speaker=per_speaker, val_n=val_n,
                                  min_dur=min_dur, min_score=min_score)
-    written = _run_export(
+    # 校验拒绝（ok=False，wav 未写出）与预过滤 skipped 合并汇报
+    written_all = _run_export(
         _src, out_dir, items, len(skipped), len(segments), workers=workers,
         tasks=tasks, task_id=task_id, sample_rate=sample_rate,
         trim=trim, normalize=normalize, language=language,
     )
+    written = [w for w in written_all if w.get("ok")]
+    for w in written_all:
+        if not w.get("ok"):
+            skipped.append({"reason": "；".join(w.get("issues") or ["校验未过"]),
+                            "seg": SimpleNamespace(start=w["start"], end=w["end"],
+                                                   text=w.get("text") or "")})
 
     # Slice written by speaker in first-appearance order (seq order is contiguous)
     groups_written: dict[str, list[dict]] = {}

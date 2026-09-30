@@ -798,16 +798,22 @@ tr.seg-row.locked .seg-num { color: #ffd166; }
 #page-train { }
 #train-grid {
   flex: 1; min-height: 0; display: grid; gap: 0;
-  grid-template-columns: 260px 1fr 300px;
+  /* 中列写成 minmax(0, 1fr)：`1fr` 的最小尺寸是内容宽度，素材名/数据集路径
+     一长就把中列撑过可用宽度、把右列 300px 的配置栏挤出视口（只剩一条窄边）。 */
+  grid-template-columns: minmax(190px, 260px) minmax(0, 1fr) minmax(240px, 300px);
   grid-template-areas: "roles pipeline inspector";
+  overflow: hidden;
 }
 #train-roles     { grid-area: roles; border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
-#train-pipeline  { grid-area: pipeline; display: flex; flex-direction: column; min-height: 0; }
-#train-inspector { grid-area: inspector; border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; overflow: auto; }
+#train-pipeline  { grid-area: pipeline; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+#train-inspector { grid-area: inspector; border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: auto; }
 .train-col-title {
   padding: 7px 12px; font-size: 12px; font-weight: 700; color: var(--muted);
   background: var(--panel-2); border-bottom: 1px solid var(--border); flex-shrink: 0;
 }
+.train-pipeline-head { display: flex; align-items: center; gap: 8px; }
+.train-pipeline-head .spacer { flex: 1; }
+.train-pipeline-head .btn { font-size: 11px; padding: 2px 10px; }
 #train-role-list { flex: 1; min-height: 0; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
 .train-role-card {
   border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; cursor: pointer;
@@ -815,6 +821,8 @@ tr.seg-row.locked .seg-num { color: #ffd166; }
 }
 .train-role-card:hover { border-color: var(--accent); }
 .train-role-card.active { border-color: var(--accent); background: var(--accent-dim); }
+.train-role-card.empty { opacity: 0.5; }
+.train-role-card.empty:hover { border-color: var(--border); }
 .train-role-name { font-weight: 700; display: flex; align-items: center; gap: 8px; }
 .train-role-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .train-role-meta { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; }
@@ -825,9 +833,15 @@ tr.seg-row.locked .seg-num { color: #ffd166; }
 .pad { padding: 10px 12px; }
 
 /* 管线步骤卡 */
-#train-steps { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+/* 步骤卡限高可滚动（其余高度留给素材列表）；主操作「开始训练」已挪到标题栏，
+   不会随列表滚走。旧版它是 overflow:auto 的弹性项，会和日志一起被压到 0，
+   卡片整块消失。 */
+#train-steps {
+  flex: 0 1 auto; min-height: 80px; max-height: 55%;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; overflow: auto;
+}
 .step-card {
-  border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px;
   background: var(--panel-2); display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
 }
 .step-card .st-name { font-weight: 600; min-width: 150px; }
@@ -836,8 +850,24 @@ tr.seg-row.locked .seg-num { color: #ffd166; }
 .step-card .st-state.run { color: var(--accent); }
 .step-card .st-actions { display: flex; gap: 6px; }
 .step-card button { padding: 3px 10px; font-size: 12px; }
-#train-dataset-info { padding: 4px 14px 8px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; }
-#train-dataset-info b { color: var(--text); }
+#train-dataset-info { padding: 4px 14px 8px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; min-width: 0; }
+#train-dataset-info b { color: var(--text); overflow-wrap: anywhere; }
+/* 素材列表：自己滚动，不再把中列撑长（撑长就挤掉日志和步骤卡）。行固定高度，
+   否则 flex 收缩会把行压成重叠的两行字。 */
+#train-items { flex: 1 1 auto; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 2px; padding: 2px 12px 8px; }
+.train-items-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.train-items-head .spacer { flex: 1; }
+.train-item-row {
+  flex: none;
+  display: flex; align-items: center; gap: 8px; padding: 3px 8px;
+  border-radius: 6px; cursor: pointer; font-size: 12px;
+}
+.train-item-row:hover { background: var(--panel-2); }
+.train-item-row input { accent-color: var(--accent); flex: none; }
+.train-item-row .ti-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.train-item-row .ti-meta { color: var(--muted); white-space: nowrap; }
+.train-item-row .ti-q { color: var(--text); }
+.train-item-row.off .ti-name, .train-item-row.off .ti-meta { opacity: 0.45; text-decoration: line-through; }
 .train-log {
   flex: 1; min-height: 0; overflow: auto; margin: 0 12px 10px;
   padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
@@ -845,6 +875,37 @@ tr.seg-row.locked .seg-num { color: #ffd166; }
   white-space: pre-wrap; word-break: break-all;
 }
 .train-log:empty::before { content: "（无日志）"; color: var(--muted); }
+.train-log.placeholder { color: var(--muted); }
+
+/* ── 管线日志坞（底部停靠：整页宽 · 可拖高 · 折叠 · 放大） ── */
+#train-log-dock {
+  position: relative; flex: 0 0 auto;
+  height: var(--trainlog-h, 200px); min-height: 34px;   /* 与 JS 的 LOG_DEFAULT_H 一致 */
+  display: flex; flex-direction: column;
+  border-top: 1px solid var(--border); background: var(--panel);
+}
+#train-log-dock.collapsed { height: auto; }
+#train-log-dock.collapsed .train-log { display: none; }
+#train-log-dock .train-log { margin: 8px 12px 10px; }
+.log-dock-grip {
+  position: absolute; left: 0; right: 0; top: -3px; height: 7px;
+  cursor: row-resize; z-index: 5; background: transparent;
+}
+.log-dock-grip:hover, .log-dock-grip.active { background: var(--accent-dim); }
+.log-dock-head {
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px; flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+}
+.log-dock-title { font-weight: 700; font-size: 12px; }
+.log-dock-head .btn { font-size: 11px; padding: 2px 8px; }
+#train-log-state, #train-log-full-state { font-size: 11px; white-space: nowrap; }
+
+/* 日志放大视图：占满窗口看清长行（与底部坞同时更新） */
+.log-modal {
+  width: min(1500px, 95vw); height: 88vh; max-height: 88vh;
+  display: flex; flex-direction: column; padding: 12px 14px;
+}
+.log-modal .train-log { margin: 10px 0 0; }
 
 /* 配置 / 试听 */
 #train-config-form, #train-infer-panel { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
@@ -922,3 +983,37 @@ tr.seg-row.locked .seg-num { color: #ffd166; }
 /* 角色卡片：已吸收声纹样本数（进化程度可见） */
 .pool-emb { font-size: 10px; color: var(--muted, #9aa); margin-left: 6px; white-space: nowrap; gap: 2px; }
 .pool-emb.strong { color: var(--accent, #6c9cff); font-weight: 600; }
+
+/* ══════════════════════════════════════════════════════════════════════
+   终端页（vc CLI 的网页入口）
+   ────────────────────────────────────────────────────────────────────── */
+.ico-terminal { --ico: url("../vendor/harmony-icons/ic_public_more_list.svg"); }
+
+#page-term { min-height: 0; }
+.term-out {
+  flex: 1; min-height: 0; overflow-y: auto;
+  background: #101018; color: #d6d6e4;
+  font: 12.5px/1.55 "Cascadia Mono", Consolas, "Courier New", monospace;
+  padding: 10px 14px; white-space: pre-wrap; word-break: break-all;
+}
+.term-out > div { min-height: 1.4em; }
+.term-out .t-cmd  { color: #8fd0ff; font-weight: 600; }
+.term-out .t-ok   { color: var(--ok, #46c06a); }
+.term-out .t-err  { color: var(--danger, #ff6b6b); }
+.term-out .t-dim  { color: var(--muted, #8f8fa8); }
+.term-input-row {
+  display: flex; gap: 8px; align-items: center;
+  border-top: 1px solid var(--border); background: var(--panel);
+  padding: 8px 14px;
+}
+.term-prompt {
+  color: var(--accent); font-weight: 700;
+  font: 13px/1 "Cascadia Mono", Consolas, monospace; flex: none;
+}
+#term-in {
+  flex: 1; background: transparent; border: none; outline: none;
+  color: var(--text); padding: 4px 0; cursor: text;
+  font: 13px/1.4 "Cascadia Mono", Consolas, "Courier New", monospace;
+}
+#term-in::placeholder { color: var(--muted); }
+#term-in:disabled { opacity: 0.55; }

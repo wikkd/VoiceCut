@@ -1280,6 +1280,106 @@ const makeWav = (seconds, sr = 16000) => {
     console.log("NCLB:", JSON.stringify(rNclb.result && rNclb.result.result && rNclb.result.result.value));
     if (rNclb.result && rNclb.result.exceptionDetails) console.log("NCLB-EXC:", JSON.stringify(rNclb.result.exceptionDetails));
 
+    // FBDEBOUNCE：声纹反馈打包——防抖合并修正 → 吸收(absorb) → 链尾恰好一次重匹配(rescan)
+    // 回归点（2026-09-26 修）：静默更新立即启动会撞上用户正在进行的连续修正；
+    // 拆分后额外验证「多轮修正只做一次全量比对」的打包语义。
+    // 用打桩 fetch 拦截 /api/speakers/absorb + /api/speakers/rescan + 假任务结果：
+    // A：调用后立即不发送、不置 identifying（旧实现立即 POST + 冻结）；
+    // B：防抖到期后恰好一次吸收，链尾恰好一次重匹配；
+    // C：等待期再修正 → 计时重置合并，最终吸收 2 次、重匹配 2 次。
+    const rFb = await send("Runtime.evaluate", { expression: `(async () => {
+      const vc = window.__vc;
+      const sl = (ms) => new Promise(r => setTimeout(r, ms));
+      const item = (vc.state.items || [])[0];
+      if (!item) return { err: 'no item' };
+      const segs = vc.state.segmentsByItem.get(item.id) || [];
+      if (!segs.length) return { err: 'no segments' };
+      const ch = (vc.state.characters || [])[0] || { id: 'c-x' };
+      const mk = () => ({ item_id: item.id, seg_id: segs[0].id, character_id: ch.id,
+        start: segs[0].start, end: segs[0].end });
+      const orig = window.fetch;
+      const json = (o) => Promise.resolve(new Response(JSON.stringify(o),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      let absPosts = 0, rescanPosts = 0;
+      window.fetch = (u, o) => {
+        const url = String(typeof u === 'string' ? u : ((u && u.url) || ''));
+        if (o && o.method === 'POST' && url.indexOf('/api/speakers/absorb') >= 0) {
+          absPosts++; return json({ task_id: 'fake-abs' });
+        }
+        if (o && o.method === 'POST' && url.indexOf('/api/speakers/rescan') >= 0) {
+          rescanPosts++; return json({ task_id: 'fake-rescan' });
+        }
+        if (url.indexOf('/api/tasks/fake-abs') >= 0) {
+          return json({ status: 'done', progress: 1, result: { absorbed: 1, characters: [] } });
+        }
+        if (url.indexOf('/api/tasks/fake-rescan') >= 0) {
+          return json({ status: 'done', progress: 1,
+            result: { absorbed: 0, bound: 0, moved: 0, characters: [] } });
+        }
+        return orig(u, o);
+      };
+      vc.feedbackDebounceMs = 250;      // 测试档：250ms
+      const out = {};
+      try {
+        // A：调用后立即不发送、不冻结
+        vc.sendCharacterFeedback([mk()]);
+        out.notSentEarly = (absPosts + rescanPosts) === 0;
+        out.notFrozen = vc.state.identifying === false;   // 旧实现此时已 true
+        // B：吸收链走完 → 恰好 1 吸收 + 1 重匹配（上限 5s）
+        let cbDone = false;
+        for (let i = 0; i < 50 && !cbDone; i++) {
+          await sl(100);
+          cbDone = absPosts === 1 && rescanPosts === 1 && vc.state.identifying === false;
+        }
+        out.absOnce = absPosts === 1;
+        out.rescanOnce = rescanPosts === 1;
+        out.cbDone = cbDone;
+        // C：等待期再修正 → 计时重置合并；最终吸收 2 次、重匹配 2 次
+        vc.sendCharacterFeedback([mk()]);
+        await sl(80);                       // < 250ms 防抖窗口
+        out.notResetEarly = absPosts === 1; // 重置期间仍未发送
+        let chain2 = false;
+        for (let i = 0; i < 50 && !chain2; i++) {
+          await sl(100);
+          chain2 = absPosts === 2 && rescanPosts === 2 && vc.state.identifying === false;
+        }
+        out.absSecond = absPosts === 2;
+        out.rescanSecond = rescanPosts === 2;
+      } finally {
+        window.fetch = orig;
+        vc.feedbackDebounceMs = 10000;
+      }
+      out.ok = out.notSentEarly && out.notFrozen && out.absOnce && out.rescanOnce
+        && out.cbDone && out.notResetEarly && out.absSecond && out.rescanSecond;
+      out.fails = Object.entries(out).filter(([k, v]) => k !== 'ok' && v !== true).map(([k]) => k);
+      return out;
+    })()`, awaitPromise: true, returnByValue: true });
+    console.log("FBDEBOUNCE:", JSON.stringify(rFb.result && rFb.result.result && rFb.result.result.value));
+    if (rFb.result && rFb.result.exceptionDetails) console.log("FBDEBOUNCE-EXC:", JSON.stringify(rFb.result.exceptionDetails));
+
+    // LASTITEM（打卡）：启动自动回到上次工作区。项目/页面/面板布局本就有记忆，
+    // 这里验证素材级恢复：选中一个非首个素材 → 刷新 → boot 后应自动回到该素材
+    // （旧行为是永远落到 items[0]）。
+    const rLi = await send("Runtime.evaluate", { expression: `(async () => {
+      const vc = window.__vc;
+      const items = vc.state.items || [];
+      const cur = vc.state.currentItem && vc.state.currentItem.id;
+      const target = (items.find(x => x.id !== cur && x.id !== items[0].id)
+        || items.find(x => x.id !== cur));
+      if (!target) return { err: 'need another item' };
+      await vc.selectItem(target);
+      return { target: target.id };
+    })()`, awaitPromise: true, returnByValue: true });
+    await send("Page.reload", { ignoreCache: true });
+    await sleep(3500);
+    const rLr = await send("Runtime.evaluate", { expression: `(() => ({
+      booted: document.body.dataset.vc,
+      cur: window.__vc.state.currentItem && window.__vc.state.currentItem.id
+    }))()`, returnByValue: true });
+    const liPick = v(rLi), liBack = v(rLr);
+    console.log("LASTITEM:", JSON.stringify({ picked: liPick, afterReload: liBack,
+      ok: !!(liPick && liPick.target && liBack && liBack.booted === "ok" && liBack.cur === liPick.target) }));
+
     // 恢复默认页面（剪辑），避免影响后续测试
     await send("Runtime.evaluate", { expression: `window.__vc.setPage('edit')`, returnByValue: true });
     ws.close();

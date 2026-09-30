@@ -36,6 +36,16 @@ def test_orphan_keeps_trained_and_referenced():
     assert [c["id"] for c in out] == []
 
 
+def test_orphan_keeps_project_scoped_labels():
+    # 老版本/项目级识别写入 p- 前缀项目作用域标签，owner 不是素材 id；
+    # 不传 existing_project_ids 时（旧语义）会被误判为死素材而清掉，
+    # 传入后必须视为存活（2026-09-27 事故：12 个老角色被连清，4375 条引用悬空）。
+    chars = [_ch("legacy", ["p-proj1:说话人1"]),
+             _ch("madoka", ["p-proj1:鹿目圆"])]
+    assert orphan_characters(chars, LIVE, existing_project_ids=frozenset({"p-proj1"})) == []
+    assert [c["id"] for c in orphan_characters(chars, LIVE)] == ["legacy", "madoka"]
+
+
 def test_segments_from_subs_shape():
     subs = [{"start": 1.5, "end": 3.0, "text": "はい"},
             {"start": 3.0, "end": 9.0, "text": "そうか"}]

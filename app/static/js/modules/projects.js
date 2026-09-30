@@ -2,7 +2,7 @@
 // 由 createProjects(ctx) 创建；ctx 注入 util + state + 数据层（store）+ 跨模块闭包，
 // 避免与功能模块形成循环 import。素材列表与项目下拉的 DOM 事件在工厂内一次性绑定。
 export function createProjects(ctx) {
-  const { $, esc, ico, fmtDur, toast, api, state, LS_PROJECT,
+  const { $, esc, ico, fmtDur, toast, api, state, LS_PROJECT, loadLastItemId,
           loadProject, fillItemStates, saveProjectNow, savePoolNow,
           selectItem, resetWaveUI, renderPool, renderAutoAnalyzeBtn,
           renderAutoTrainingBtn, renderAutoGapScanBtn,
@@ -196,7 +196,7 @@ export function createProjects(ctx) {
     });
   }
 
-  async function selectProject(proj) {
+  async function selectProject(proj, restore) {
     if (state.dirtyItems.size) await saveProjectNow();
     if (state.poolDirty) await savePoolNow();
     state.currentProject = proj;
@@ -217,10 +217,18 @@ export function createProjects(ctx) {
     renderAutoGapScanBtn();
     state.segmentsByItem = new Map();
     state.speakerSegsByItem = new Map();
+    // 波形缓存随项目一起释放：每项 ~100KB 浮点数组 × 数百素材，跨项目累积
+    // 没有任何复用价值（item id 不跨项目），长会话里就是白占的堆内存。
+    peaksCache.clear();
     renderMediaList();
     await loadAllItemData();
-    if (state.items.length) await selectItem(state.items[0]);
-    else clearWorkbench();
+    if (state.items.length) {
+      // 打卡：优先回到该项目最后工作的素材（已删除则落第一个）
+      const wantId = loadLastItemId(proj.id);
+      const it = (wantId && state.items.find(x => x.id === wantId)) || state.items[0];
+      await selectItem(it);
+      if (restore && wantId && it.id === wantId) toast(`已回到上次工作区：${proj.name} · ${it.name}`);
+    } else clearWorkbench();
     attachActiveTasks();
   }
 

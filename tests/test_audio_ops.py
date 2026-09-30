@@ -105,3 +105,24 @@ def test_compute_peaks_stereo_downmix(tmp_path: Path) -> None:
     hi = max(pk[1] for pk in peaks)
     assert 0.2 < hi <= 0.5
 
+
+
+def test_read_wav_windows_matches_read_wav(tmp_path: Path) -> None:
+    """流式窗口解码与全量 read_wav 逐样本同值（PCM16 / FLOAT 两种 subtype）。"""
+    from app.audio_ops import read_wav_windows
+
+    sr = 16000
+    t = np.linspace(0, 1, sr, endpoint=False)
+    mono = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    # 末窗口越界（截到文件尾）、空窗（end<=start）也要与全量切片一致
+    wins = [(0.0, 0.25), (0.25, 0.5), (0.4, 0.9), (0.95, 1.5), (0.5, 0.4)]
+    for subtype in ("PCM_16", "FLOAT"):
+        p = tmp_path / f"{subtype}.wav"
+        sf.write(str(p), mono, sr, subtype=subtype)
+        full, sr2 = read_wav(p)
+        for (a, b), seg in zip(wins, read_wav_windows(p, wins)):
+            i0 = max(0, int(a * sr2))
+            i1 = min(full.shape[0], max(i0, int(b * sr2)))
+            expect = full[i0:i1]
+            assert expect.shape == seg.shape, (subtype, a, b)
+            np.testing.assert_array_equal(expect, seg)

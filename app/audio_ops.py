@@ -34,6 +34,26 @@ def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
     return mono, sr
 
 
+def read_wav_windows(path: str | Path,
+                     windows: list[tuple[float, float]]) -> list[np.ndarray]:
+    """流式读取若干 [start, end) 秒窗口 → 与 windows 对齐的单声道 float32 列表。
+
+    解码与下混口径和 read_wav 完全一致（逐样本同值），但整文件不再进内存：
+    长素材逐窗口打分时峰值内存从 O(全长) 降到 O(窗口)。
+    """
+    out: list[np.ndarray] = []
+    with sf.SoundFile(str(path)) as f:
+        sr = f.samplerate
+        n = len(f)
+        for start, end in windows:
+            a = max(0, int(float(start) * sr))
+            b = min(n, max(a, int(float(end) * sr)))
+            f.seek(a)
+            block = f.read(b - a, dtype="float32", always_2d=True)
+            out.append(block.mean(axis=1).astype(np.float32))
+    return out
+
+
 def wav_duration(path: str | Path) -> float | None:
     """直读 wav 头取时长（秒）；失败返回 None（调用方回退 ffmpeg）。
 

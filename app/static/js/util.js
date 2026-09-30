@@ -16,6 +16,23 @@ export const $ = (s) => /** @type {HTMLElement|null} */ (document.querySelector(
 export const $$ = (s) => Array.from(document.querySelectorAll(s));
 
 export const LS_PROJECT = "vc.project.v1";   // 记住上次选中的项目
+export const LS_LASTITEM = "vc.lastItem.v1"; // 每项目最后工作的素材（打卡自动回到上次工作区）
+
+/** @param {string} pid @returns {string|null} */
+export function loadLastItemId(pid) {
+  try { return JSON.parse(localStorage.getItem(LS_LASTITEM) || "{}")[pid] || null; } catch (e) { return null; }
+}
+
+/** @param {string} pid @param {string} iid */
+export function rememberLastItem(pid, iid) {
+  try {
+    const m = JSON.parse(localStorage.getItem(LS_LASTITEM) || "{}");
+    if (m[pid] === iid) return;
+    m[pid] = iid;
+    localStorage.setItem(LS_LASTITEM, JSON.stringify(m));
+  } catch (e) {}
+}
+
 export const SEG_MIN = 1.0, SEG_MAX = 15.0;
 export const SEEK_STEP = 5, SEEK_FAST = 15, NUDGE_STEP = 0.5, VOL_STEP = 0.05; // 快退快进秒数 / 选区微调步长(s) / 音量步进(5%)
 
@@ -63,7 +80,11 @@ export async function api(url, opts) {
   const r = await fetch(url, opts);
   let j = null;
   try { j = await r.json(); } catch (e) { /* ignore */ }
-  if (!r.ok) throw new Error((j && j.error) || `HTTP ${r.status}`);
+  if (!r.ok) {
+    const err = new Error((j && j.error) || `HTTP ${r.status}`);
+    err.status = r.status;   // 调用方可区分 404（任务已不存在）与网络抖动
+    throw err;
+  }
   return j;
 }
 

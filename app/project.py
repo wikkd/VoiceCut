@@ -141,6 +141,8 @@ def merge_locked_segments(prev: list, incoming: list, *,
     这里以磁盘为准收敛：``prev`` 为落盘版本，凡其中 ``locked`` 的片段，
     - id 在 ``incoming`` 中存在 → 整条以 ``prev`` 为准（locked / characterId /
       text / language / speakerLabel / mixed 全部还原，人工改过的一律不被冲掉）；
+      唯 **q**（机器生成的清晰度分，非人工成果）取 incoming 刷新——训练前质检
+      链对 locked 片段同样打分（与项目清晰度打分同口径）；
     - id 不存在（被去重吞掉 / 被 mixed 判为拆分 / 被字幕重建替换）→ 先移除与之
       明显重叠（≥ ``overlap_ratio``）的非锁定片段，再把人工版本补回，不丢人工成果。
 
@@ -155,7 +157,13 @@ def merge_locked_segments(prev: list, incoming: list, *,
     out: list = []
     for s in (incoming or []):
         p = by_id.get(s.get("id"))
-        out.append(dict(p) if p is not None else s)
+        if p is None:
+            out.append(s)
+            continue
+        m = dict(p)
+        if "q" in s:            # 机器指标随写回刷新，其余字段以人工版为准
+            m["q"] = s["q"]
+        out.append(m)
     have = {s.get("id") for s in out}
     for p in locked_prev:
         if p["id"] in have:
@@ -232,6 +240,26 @@ def save_pool(workdir: Path, project_id: str, characters: list) -> dict:
     extra["characters"] = chars
     db.update_project_extra(conn, project_id, extra)
     return {"characters": chars}
+
+
+def get_pool_emb_model(workdir: Path, project_id: str) -> str:
+    """池内质心所属的 embedder 源 tag（"" = 老池/未记录，视为与当前源兼容）。"""
+    v = _load_extra(workdir, project_id).get("emb_model")
+    return v if isinstance(v, str) else ""
+
+
+def set_pool_emb_model(workdir: Path, project_id: str, tag: str) -> None:
+    """记录池内质心的 embedder 源 tag（闲置进化升级成功后写入；save_pool 保留它）。"""
+    conn = db.get_conn(workdir)
+    rec = db.fetch_project_record(conn, project_id)
+    try:
+        extra = json.loads(rec["extra"] or "{}") if rec else {}
+    except Exception:
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
+    extra["emb_model"] = tag
+    db.update_project_extra(conn, project_id, extra)
 
 
 def _load_extra(workdir: Path, project_id: str) -> dict:

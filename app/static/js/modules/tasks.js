@@ -3,9 +3,10 @@
 // 本模块在其他功能模块之前创建，trackTask 等对外是真函数；
 // 对 pool/segments/subtitles/waveform 的调用以闭包注入，规避模块创建顺序耦合。
 export function createTasks(ctx) {
-  const { $, api, esc, ico, toast, state, pushUndo,
+  const { $, api, esc, ico, toast, state, pushUndo, savePoolNow,
           renderMediaList, refreshItems, loadAllItemData,
-          renderPool, renderSegments, renderSubs, selectItem, afterAnalyze } = ctx;
+          renderPool, renderSegments, renderSubs, selectItem, afterAnalyze,
+          resetFeedbackChain } = ctx;
 
   // opts.quiet：静默任务（如声纹重匹配）——仍走气泡进度与取消，但不锁界面
   function trackTask(taskId, doneCb, opts) {
@@ -17,19 +18,40 @@ export function createTasks(ctx) {
     updateStatusbar();
   }
 
+  // 识别整池替换前，把本地未落盘的用户可见改动叠加到最新池上：识别运行期间
+  // identifying 冻结了池落盘，改名/配色只存在于本地；直接用任务结果/服务端池
+  // 覆盖会把改名冲掉（「角色池无法改名」的前端半边）。名字/颜色以本地为准，
+  // 任务新建的角色保留，本地新建的角色追加；随后落盘与后端收敛到同一份。
+  function mergeLocalUserFields(fresh) {
+    const localById = new Map((state.characters || []).map((c) => [c.id, c]));
+    const freshIds = new Set(fresh.map((c) => c.id));
+    const merged = fresh.map((ch) => {
+      const lo = localById.get(ch.id);
+      return lo ? { ...ch, name: lo.name, color: lo.color } : ch;
+    });
+    (state.characters || []).forEach((c) => { if (!freshIds.has(c.id)) merged.push(c); });
+    return merged;
+  }
+
   // 后台自动分析完成：刷新角色池 / 素材 / 片段 / 字幕
   async function autoAnalyzeDone(result) {
     if (!result) return;
     pushUndo("说话人识别");   // 识别结果覆盖前快照（导入自动分析 / 刷新后重挂任务均覆盖）
-    if (Array.isArray(result.characters)) state.characters = result.characters;
     try {
       if (state.currentProject) {
         const j = await api(`/api/projects/${state.currentProject.id}`);
-        if (Array.isArray(j.characters)) state.characters = j.characters;
+        if (Array.isArray(j.characters)) {
+          state.characters = mergeLocalUserFields(j.characters);
+          state.poolDirty = true;
+          savePoolNow(true);   // 此刻已合并最新池，立即落盘（不等 identifying 复位，避免被后续自动任务再冻结）
+        }
         state.items = j.items || [];
         renderMediaList();
       }
-    } catch (e) { /* 网络抖动忽略，用任务结果兜底 */ }
+    } catch (e) {
+      /* 网络抖动忽略，用任务结果兜底（可能覆盖识别期间的本地改名，可撤销救回） */
+      if (Array.isArray(result.characters)) state.characters = result.characters;
+    }
     await loadAllItemData();
     renderPool(); renderSegments(); renderSubs();
     const created = (result.created || []).length, merged = (result.merged || 0);
@@ -49,7 +71,7 @@ export function createTasks(ctx) {
     try {
       if (state.currentProject) {
         const j = await api(`/api/projects/${state.currentProject.id}`);
-        if (Array.isArray(j.characters)) state.characters = j.characters;
+        if (Array.isArray(j.characters)) state.characters = mergeLocalUserFields(j.characters);
       }
     } catch (e) { /* 网络抖动忽略，渲染旧池 */ }
     renderPool();
@@ -69,10 +91,17 @@ export function createTasks(ctx) {
       tasks.forEach((t) => {
         if (state.activeTasks.has(t.id)) return;
         let cb = null;
+        let quiet = false;
         if (t.kind === "speakers") cb = autoAnalyzeDone;
-        else if (t.kind === "train") cb = autoTrainDone;
+        else if (t.kind === "train") { cb = autoTrainDone; quiet = true; }  // 训练不锁界面（与提交处同语义）
         else if (t.kind === "import") cb = (r) => { if (r) refreshItems(); };
-        if (cb) trackTask(t.id, cb);
+        else if (t.kind === "absorb" || t.kind === "rescan" || t.kind === "feedback"
+                 || t.kind === "gapscan" || t.kind === "transcribe" || t.kind === "subs") {
+          // 自动恢复/重连的通用任务：完成后刷新数据即可，无专属链式状态
+          cb = async () => false;
+          quiet = true;
+        }
+        if (cb) trackTask(t.id, cb, quiet ? { quiet: true } : undefined);
       });
     } catch (e) { /* 忽略 */ }
   }
@@ -84,6 +113,7 @@ export function createTasks(ctx) {
     if (!state.activeTasks.size) {
       clearInterval(state.pollTimer); state.pollTimer = null; updateStatusbar(); return;
     }
+    let ghost = false;   // 本轮是否发现 404 任务（服务重启导致 id 失踪）
     for (const [tid, info] of state.activeTasks) {
       try {
         const t = await api(`/api/tasks/${tid}`);
@@ -111,7 +141,23 @@ export function createTasks(ctx) {
           state.identifying = false;
           finalizeTaskBubble(tid, "", "任务已取消", 1500);
         }
-      } catch (e) { /* 网络抖动忽略 */ }
+      } catch (e) {
+        if (e && e.status === 404) {
+          // 服务重启后旧任务 id 不存在：清幽灵任务、解冻界面；可恢复的任务
+          // 已由后端自动重新排队，随后 attachActiveTasks 把新任务挂回来。
+          state.activeTasks.delete(tid);
+          try { if (resetFeedbackChain) resetFeedbackChain(); } catch (e2) { /* 未注入忽略 */ }
+          state.identifying = false;
+          finalizeTaskBubble(tid, "", "服务重启，任务已中断", 4000);
+          ghost = true;
+          continue;
+        }
+        /* 网络抖动忽略 */
+      }
+    }
+    if (ghost) {
+      toast("检测到服务重启：原任务已中断，可恢复的任务已自动重新排队", 6000);
+      attachActiveTasks();
     }
     updateStatusbar();
   }
@@ -223,5 +269,5 @@ export function createTasks(ctx) {
   }
 
   return { trackTask, autoAnalyzeDone, attachActiveTasks, updateStatusbar,
-           cancelAllTasks, selectResultItem };
+           cancelAllTasks, selectResultItem, mergeLocalUserFields };
 }

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import sys
@@ -199,29 +200,62 @@ def transcribe_timed(
     model: str = "medium",
     task: str = "transcribe",
     progress_cb=None,
+    cache=None,
+    item_id: str | None = None,
 ) -> list[dict]:
-    """Transcribe a whole file with per-segment timestamps (for the subtitle panel)."""
+    """Transcribe a whole file with per-segment timestamps (for the subtitle panel).
+
+    ``cache`` + ``item_id`` 同时给出时走 asr_cache：命中直接跳过 Whisper，
+    未命中跑完把**原始分段流**入库（规范化等后处理两条路径都重做，产物一致）。
+    """
     _init_runtime()
+    cached = (cache.load(item_id, wav_path, model, language, task, "segs")
+              if cache and item_id else None)
+    if cached is not None:
+        if progress_cb:
+            progress_cb(1.0)
+        return [{"start": round(s, 3), "end": round(e, 3),
+                 "text": norm} for s, e, t in cached
+                if (norm := _normalize_jp_text(t))]
     # 绝不走批量管线：BatchedInferencePipeline 按 VAD 分块合批，段数会从 15 段
     # 变成 2 段，而字幕面板依赖逐段的 start/end 边界。
     segments, info = _whisper_call(
         model, task, wav_path, language=language,
         word_timestamps=False, batched_ok=False)
     total = float(getattr(info, "duration", 0) or 0) or 0.0
-    subs: list[dict] = []
+    raw: list[tuple[float, float, str]] = []
     for seg in segments:
-        text = _normalize_jp_text(seg.text)
-        if text:
-            subs.append({
-                "start": round(float(seg.start), 3),
-                "end": round(float(seg.end), 3),
-                "text": text,
-            })
+        raw.append((float(seg.start), float(seg.end), seg.text))
         if progress_cb and total > 0:
             progress_cb(min(0.99, float(seg.end) / total))
+    if cache and item_id:
+        cache.store(item_id, wav_path, model, language, task, "segs", raw)
+    subs = [{"start": round(s, 3), "end": round(e, 3), "text": norm}
+            for s, e, raw_text in raw if (norm := _normalize_jp_text(raw_text))]
     if progress_cb:
         progress_cb(1.0)
     return subs
+
+
+def _map_words_to_clips(
+    words: list[tuple[float, float, str]],
+    clips: list[tuple[float, float]],
+) -> list[str]:
+    """把词按中点归属映射回片段，返回与 ``clips`` 对齐的文本列表。
+
+    词表中点排序后二分定位每个 clip 的词区间，O((W+C)·logW)。等价于旧的
+    片段×词 双层扫描（长音频配数千片段时那层要多花数秒纯 Python 时间），
+    边界规则保持一致：中点 == clip 起点 → 归入，== 终点 → 不归入。
+    """
+    timed: list[tuple[float, str]] = [((ws + we) / 2.0, t) for ws, we, t in words]
+    timed.sort(key=lambda p: p[0])  # 稳定排序：中点相同的词保持原输出顺序
+    mids = [m for m, _ in timed]
+    texts: list[str] = []
+    for cs, ce in clips:
+        lo = bisect.bisect_left(mids, cs)
+        hi = bisect.bisect_left(mids, ce, lo)
+        texts.append(_normalize_jp_text("".join(t for _, t in timed[lo:hi])))
+    return texts
 
 
 def transcribe_clips_full(
@@ -233,6 +267,8 @@ def transcribe_clips_full(
     task: str = "transcribe",
     progress_cb=None,
     cancelled_cb=None,
+    cache=None,
+    item_id: str | None = None,
 ) -> list[str]:
     """Transcribe the whole file once (word-level) and map words to clips.
 
@@ -242,10 +278,21 @@ def transcribe_clips_full(
 
     Cancellation: ``cancelled_cb()`` returning True raises TaskCancelled at
     safe checkpoints (between whisper segments / clips).
+
+    ``cache`` + ``item_id`` 同时给出时走 asr_cache：缓存的是 Whisper 的原始
+    **词流**（与切分无关），命中则跳过 GPU 直接重做词→片段映射；所以同一素材
+    换片段切分、重跑识别、换模型再换回来都只花毫秒。取消发生在 Whisper 消费
+    阶段时词流不完整、不入库（见 store 在取消检查之前——词流已收齐的取消不影响）。
     """
     from app.tasks import TaskCancelled
 
     _init_runtime()
+    cached = (cache.load(item_id, wav_path, model, language, task, "words")
+              if cache and item_id else None)
+    if cached is not None:
+        if progress_cb:
+            progress_cb(1.0)
+        return _map_words_to_clips(cached, clips)
     # 只用到词级时间戳（再映射回 clip），不依赖逐段边界，允许走批量管线。
     segments, info = _whisper_call(
         model, task, wav_path, language=language,
@@ -269,18 +316,13 @@ def transcribe_clips_full(
             progress_cb(min(0.9, float(seg.end) / total))
     if progress_cb:
         progress_cb(0.9)
-
-    texts: list[str] = []
-    n = len(clips)
-    for i, (cs, ce) in enumerate(clips):
-        if cancelled_cb and cancelled_cb():
-            raise TaskCancelled()
-        parts: list[str] = []
-        for ws, we, t in words:
-            mid = (ws + we) / 2.0
-            if cs <= mid < ce:
-                parts.append(t)
-        texts.append(_normalize_jp_text("".join(parts)))
-        if progress_cb and n:
-            progress_cb(min(1.0, 0.9 + 0.1 * (i + 1) / n))
+    # 先入库再查取消：走到这里词流已收齐，是完整可复用的结果——本次取消，
+    # 恢复后的重跑也能直接命中。
+    if cache and item_id:
+        cache.store(item_id, wav_path, model, language, task, "words", words)
+    if cancelled_cb and cancelled_cb():
+        raise TaskCancelled()
+    texts = _map_words_to_clips(words, clips)
+    if progress_cb:
+        progress_cb(1.0)
     return texts

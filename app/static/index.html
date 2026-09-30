@@ -81,6 +81,8 @@
       <span class="p-item">内存 <b id="perf-mem">–</b></span>
       <span class="p-sep"></span>
       <span class="p-item">GPU <b id="perf-gpu">–</b></span>
+      <span class="p-sep"></span>
+      <span class="p-item">Mac <b id="perf-mac" title="Mac worker 路由状态">–</b></span>
     </span>
   </nav>
 
@@ -254,11 +256,12 @@
 
   </div>
 
-  <!-- 页面切换（DaVinci 式：素材库 / 剪辑 / 训练交付） -->
+  <!-- 页面切换（DaVinci 式：素材库 / 剪辑 / 训练交付 / 终端） -->
   <nav id="pagebar">
     <button class="page-btn" data-page="media"><i class="ico ico-picture"></i>素材库</button>
     <button class="page-btn active" data-page="edit"><i class="ico ico-edit"></i>剪辑</button>
     <button class="page-btn" data-page="train"><i class="ico ico-autotrain"></i>训练交付</button>
+    <button class="page-btn" data-page="term"><i class="ico ico-terminal"></i>终端</button>
   </nav>
 
   <!-- 素材库页 -->
@@ -297,7 +300,11 @@
     <div class="page-head">
       <span class="page-title">训练交付 · GPT-SoVITS</span>
       <span id="train-gpu-state" class="chip">尚未加载</span>
+      <span id="train-webui-state" class="chip">GPT-SoVITS 未启动</span>
       <span class="spacer"></span>
+      <button id="btn-gpt-webui-open" class="btn hidden" title="在新标签打开 GPT-SoVITS 完整界面">打开</button>
+      <button id="btn-gpt-webui-stop" class="btn hidden" title="停止 GPT-SoVITS WebUI（只能停止由本页启动的进程）">停止</button>
+      <button id="btn-gpt-webui-launch" class="btn" title="启动 GPT-SoVITS 完整 WebUI（等价 go-webui.bat，127.0.0.1:9874，就绪后自动开浏览器）">启动 GPT</button>
       <button id="btn-train-refresh" class="btn"><i class="ico ico-refresh"></i>刷新</button>
     </div>
     <div id="train-grid">
@@ -306,10 +313,23 @@
         <div id="train-role-list"><div class="muted pad">加载中…</div></div>
       </aside>
       <main id="train-pipeline">
-        <div class="train-col-title" id="train-pipeline-title">— 选择左侧角色 —</div>
+        <!-- 主操作钉在标题栏：阶段卡列表已限高可滚动，若把「开始训练」放在列表
+             末尾，窗口一矮就得先滚动才能看见它 -->
+        <div class="train-col-title train-pipeline-head">
+          <span id="train-pipeline-title">— 选择左侧角色 —</span>
+          <span class="spacer"></span>
+          <button id="btn-train-run" class="btn primary" disabled title="质检（提纯/降噪/识别/评分）→ 导出 → 预处理 → S2 → S1（串行）">开始训练</button>
+        </div>
         <div id="train-steps"></div>
         <div id="train-dataset-info"></div>
-        <pre id="train-log" class="train-log muted">（选择角色后显示管线日志）</pre>
+        <div class="train-col-title train-items-head">
+          <span>训练素材</span>
+          <span class="muted" style="font-weight:400;font-size:11px">（取消勾选 = 不参与此角色训练）</span>
+          <span class="spacer"></span>
+          <button id="btn-prefilter-q" class="btn" style="font-size:11px;padding:2px 8px">按评分预筛</button>
+          <button id="btn-clean-derived" class="btn" style="font-size:11px;padding:2px 8px">清理提纯缓存</button>
+        </div>
+        <div id="train-items"></div>
       </main>
       <aside id="train-inspector">
         <div class="train-col-title">配置</div>
@@ -318,9 +338,41 @@
         <div id="train-infer-panel"></div>
       </aside>
     </div>
+    <!-- 管线日志坞：整页宽度 + 底部停靠。原先挂在中间列末尾，素材列表一长
+         日志就被挤成两三行，S2/S1 的长 tqdm 行根本没法读。 -->
+    <div id="train-log-dock">
+      <div class="log-dock-grip" title="上下拖动调整日志高度（双击复位）"></div>
+      <div class="log-dock-head">
+        <span class="log-dock-title">管线日志</span>
+        <span id="train-log-state" class="muted">—</span>
+        <span class="spacer"></span>
+        <button id="btn-log-bars" class="btn" title="开=连 tqdm 进度行一起显示；关=只留关键行（进度条刷屏时更清楚），最新一条进度始终保留">进度条行</button>
+        <button id="btn-log-follow" class="btn" title="有新日志时自动滚到底部；手动往上翻会自动暂停跟随">跟随最新</button>
+        <button id="btn-log-copy" class="btn" title="复制当前显示的日志">复制</button>
+        <button id="btn-log-max" class="btn" title="在独立大窗口里查看（训练中实时更新，ESC 关闭）">放大</button>
+        <button id="btn-log-collapse" class="btn" title="折叠成一行标题，把空间还给素材列表">折叠</button>
+      </div>
+      <pre id="train-log" class="train-log placeholder">（选择角色后显示管线日志）</pre>
+    </div>
     <div id="train-queue">
       <span class="queue-title">训练队列</span>
       <div id="train-queue-items" class="muted">暂无排队任务</div>
+    </div>
+  </section>
+
+  <!-- 终端页（vc CLI 的网页入口：与命令行同一份 vc.py，exec/poll/kill 任务模型） -->
+  <section id="page-term" class="vc-page hidden">
+    <div class="page-head">
+      <span class="page-title">终端 · vc 命令行</span>
+      <span class="muted">与命令行同一套动词：status / tasks / roles / train / infer…</span>
+      <span class="spacer"></span>
+      <button id="btn-term-clear" class="btn"><i class="ico ico-clean"></i>清屏</button>
+    </div>
+    <div id="term-out" class="term-out"></div>
+    <div class="term-input-row">
+      <span class="term-prompt">vc&gt;</span>
+      <input id="term-in" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+             placeholder="输入 vc 命令回车执行；Tab 补全动词，↑↓ 历史，Ctrl+C 中断当前命令">
     </div>
   </section>
 
@@ -486,6 +538,22 @@
     </div>
   </div>
 
+  <!-- 管线日志放大视图（训练中与底部日志坞同步实时更新；ESC / 点遮罩关闭） -->
+  <div id="modal-train-log" class="modal-mask hidden">
+    <div class="modal log-modal">
+      <div class="log-dock-head">
+        <span class="log-dock-title">管线日志</span>
+        <span id="train-log-full-state" class="muted">—</span>
+        <span class="spacer"></span>
+        <button id="btn-log-full-bars" class="btn">进度条行</button>
+        <button id="btn-log-full-follow" class="btn">跟随最新</button>
+        <button id="btn-log-full-copy" class="btn">复制</button>
+        <button id="btn-log-full-close" class="btn">关闭 (ESC)</button>
+      </div>
+      <pre id="train-log-full" class="train-log"></pre>
+    </div>
+  </div>
+
   <div id="modal-help" class="modal-mask hidden">
     <div class="modal wide">
       <h3>快捷键</h3>
@@ -524,14 +592,14 @@
   <input type="file" id="file-input" multiple accept=".mp4,.mkv,.avi,.mov,.flv,.wav,.mp3,.flac,.aac,.ogg,.m4a" hidden>
   <input type="file" id="sub-file" accept=".srt,.ass,.ssa" hidden>
 
-  <!-- 后台任务（识别/训练等）运行期全屏操作锁：气泡区在遮罩上方仍可查看进度与单独取消 -->
+  <!-- 后台任务（识别/导入/转写等）运行期全屏操作锁；训练为静默任务不进遮罩（气泡区仍可查看进度与单独取消） -->
   <div id="busy-overlay" class="hidden">
     <div class="busy-box">
       <div class="busy-spinner"></div>
       <div class="busy-title">后台任务进行中…</div>
       <div class="busy-tasks"></div>
       <div class="busy-logs"></div>
-      <div class="busy-sub">识别 / 训练完成前暂停操作</div>
+      <div class="busy-sub">识别 / 导入完成前暂停操作（训练已在后台气泡中运行，可继续剪辑）</div>
       <button id="busy-cancel" class="chip danger"><i class="ico ico-close"></i>取消全部任务</button>
     </div>
   </div>

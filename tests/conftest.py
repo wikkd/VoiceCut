@@ -1,12 +1,17 @@
 """pytest 公共夹具：用 ffmpeg 合成测试音频/视频。"""
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from app.config import find_ffmpeg
+
+# 测试封闭性：单测一律不走远程路由（Mac worker），需要真实链路的用例
+# 显式设 VC_REMOTE=1（见 tests/test_remote.py 的 remote_on 夹具）。
+os.environ.setdefault("VC_REMOTE", "0")
 
 
 def _ffmpeg() -> str:

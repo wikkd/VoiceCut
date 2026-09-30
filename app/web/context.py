@@ -137,12 +137,18 @@ class WebContext:
             project_id = self.default_project_id()
         return self.store.by_project(project_id)
 
-    def role_clips(self, project_id: str, role_id: str):
-        """项目内该角色的有效片段 + 源 wav 映射 + 多数语言。"""
+    def role_clips(self, project_id: str, role_id: str, exclude_items=None):
+        """项目内该角色的有效片段 + 源 wav 映射 + 多数语言。
+
+        ``exclude_items``：训练素材筛选（该角色排除的素材 id 集合）——训练链路
+        （状态/导出/试听参考）传入，剪辑页预览不传，展示始终全量。
+        """
         segs: list = []
         sources: dict = {}
         lang_counts: dict[str, int] = {}
         for item in self.project_items(project_id):
+            if exclude_items and item.id in exclude_items:
+                continue
             if not item.wav_path or not Path(item.wav_path).exists():
                 continue
             proj = project_mod.load_project(self.cfg.workdir, item.id)
@@ -160,10 +166,41 @@ class WebContext:
                 segs.append(dataset_mod.DatasetSegment(
                     start=float(s.get("start", 0)), end=float(s.get("end", 0)),
                     text=text, item_id=item.id, language=lang,
-                    speaker="", note=""))
+                    speaker="", note="",
+                    score=(float(s["q"]) if s.get("q") is not None else None),
+                    locked=bool(s.get("locked"))))
                 sources[item.id] = item.wav_path
         majority = max(lang_counts, key=lang_counts.get) if lang_counts else "ja"
         return segs, sources, majority
+
+    def role_item_stats(self, project_id: str, role_id: str) -> list[dict]:
+        """训练素材筛选面板数据：该角色有片段的素材逐个列出可用片段数/时长。
+
+        口径与 role_clips 导出门槛一致（有文本且 ≥0.5s）；含 0 可用片段的
+        素材也列出（clips=0，勾不勾都不影响导出，但质检评分仍会跑）。
+        """
+        out: list[dict] = []
+        for item in self.project_items(project_id):
+            if not item.wav_path or not Path(item.wav_path).exists():
+                continue
+            proj = project_mod.load_project(self.cfg.workdir, item.id)
+            segs = [s for s in proj["segments"]
+                    if s.get("characterId") == role_id]
+            if not segs:
+                continue
+            good = [s for s in segs
+                    if (s.get("text") or "").strip()
+                    and float(s.get("end", 0)) - float(s.get("start", 0)) >= 0.5]
+            qs = [float(s["q"]) for s in good if s.get("q") is not None]
+            out.append({
+                "id": item.id, "name": item.name,
+                "clips": len(good),
+                "duration": round(sum(float(s.get("end", 0)) - float(s.get("start", 0))
+                                      for s in good), 1),
+                # 平均清晰度分（评分面板/按分预筛用；尚无评分 → None）
+                "avg_q": round(sum(qs) / len(qs), 1) if qs else None,
+            })
+        return out
 
     def role_exp(self, settings: dict, role: dict, override: str = "") -> str:
         exp = (override or role.get("exp") or "").strip()

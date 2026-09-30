@@ -58,42 +58,123 @@ export function createPool(ctx) {
     });
   }
 
-  let fbBusy = false;
-  let fbPending = [];        // 反馈进行中又修正的样本：排队，任务结束后补发（不丢样本）
-  async function sendCharacterFeedback(samples) {
-    if (!state.currentProject || !samples || !samples.length) return;
-    if (fbBusy || state.identifying) { fbPending.push(...samples); return; }   // 不叠加，改为排队
+  // ── 打包策略（吸收 / 重匹配拆分）──
+  // 防抖期（10s，可经 window.__vc.feedbackDebounceMs 覆盖）内的修正合成一批
+  // 「吸收」任务：只并入角色质心，毫秒~秒级（CPU 池）。全量重匹配（比对并
+  // 写回所有片段）只在吸收链走完且没有新修正时跑**一次**——任务链运行期再来
+  // 的修正进 pending、先补吸收、最后再重匹配。多轮修正只做一次全量比对，
+  // 不再有「下一个任务重复上一个任务的反复计算」。
+  const FEEDBACK_DEBOUNCE_MS = 10000;
+  let fbBusy = false;         // 吸收任务进行中
+  let rescanBusy = false;     // 重匹配任务进行中
+  let rescanDirty = false;    // 有已吸收、待重匹配的样本
+  let fbRescanSamples = [];   // 自上次重匹配以来的样本（供重匹配的 ±10s 排除区）
+  let fbTimer = null;         // 防抖计时器
+  let fbQueue = [];           // 防抖等待期累积的样本
+  let fbQueueProject = null;  // 队列样本所属项目（等待期可能切换项目）
+  let fbPending = [];         // 任务链进行中又修正的样本：排队，结束后补发（不丢样本）
+  function fbDebounceMs() {
+    const v = Number(window.__vc && window.__vc.feedbackDebounceMs);
+    return Number.isFinite(v) && v >= 0 ? v : FEEDBACK_DEBOUNCE_MS;
+  }
+  // 任务 id 失踪（服务重启，tasks.js 轮询 404）时解除链式冻结：
+  // 后端已自动把中断任务重新排队，这里只负责让界面回到可继续修正的状态。
+  function resetFeedbackChain() {
+    fbBusy = false;
+    rescanBusy = false;
+    state.identifying = false;
+  }
+  function chainIdle() { return !fbBusy && !rescanBusy && !state.identifying; }
+  function sendCharacterFeedback(samples) {
+    if (!samples || !samples.length) return;
+    if (!chainIdle()) { fbPending.push(...samples); return; }   // 任务链进行中：排队不丢
+    const pid = state.currentProject ? state.currentProject.id : null;
+    if (!pid) return;
+    if (fbQueue.length && fbQueueProject && fbQueueProject !== pid) {
+      // 防抖等待期切换了项目：旧批次立即按其所属项目发出，不并入新项目的批次
+      const old = { pid: fbQueueProject, samples: fbQueue.splice(0) };
+      fbQueueProject = null;
+      if (fbTimer) { clearTimeout(fbTimer); fbTimer = null; }
+      dispatchAbsorb(old.pid, old.samples);
+    }
+    fbQueue.push(...samples);
+    fbQueueProject = pid;
+    if (fbTimer) clearTimeout(fbTimer);
+    fbTimer = setTimeout(flushFeedback, fbDebounceMs());
+    if (fbDebounceMs() > 1500) toast(`${Math.round(fbDebounceMs() / 1000)} 秒后打包静默更新（继续修正会自动合并）`);
+  }
+  async function flushFeedback() {   // 防抖到点 → 吸收一批（不含重匹配）
+    fbTimer = null;
+    const pid = fbQueueProject;
+    const samples = fbQueue.splice(0);
+    fbQueueProject = null;
+    if (!pid || !samples.length) return;
+    if (!chainIdle()) {   // 等待期有识别/反馈任务启动 → 放回队列稍后再试
+      fbQueue.push(...samples); fbQueueProject = pid;
+      fbTimer = setTimeout(flushFeedback, fbDebounceMs());
+      return;
+    }
+    dispatchAbsorb(pid, samples);
+  }
+  async function dispatchAbsorb(pid, samples) {
     const seen = new Set(); const uniq = [];
-    samples.slice(0, 20).forEach(s => {       // 单次最多吸收 20 个样本
+    samples.slice(0, 20).forEach(s => {       // 单批最多吸收 20 个样本
       const k = s.item_id + ":" + s.seg_id;
       if (s.character_id && !seen.has(k)) { seen.add(k); uniq.push(s); }
     });
-    if (!uniq.length) return;
+    if (!uniq.length) { maybeRescan(pid); return; }
+    fbRescanSamples.push(...uniq);            // 供重匹配的 ±10s 排除区
+    rescanDirty = true;
     fbBusy = true;
-    state.identifying = true;   // 冻结池落盘与聚焦刷新，防止读写竞态（同识别任务）
+    state.identifying = true;   // 吸收改池：冻结池落盘与聚焦刷新，整条任务链结束才解除
     try {
-      const j = await api("/api/speakers/feedback", { method: "POST",
+      const j = await api("/api/speakers/absorb", { method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project_id: state.currentProject.id, samples: uniq }) });
+        body: JSON.stringify({ project_id: pid, samples: uniq }) });
       trackTask(j.task_id, async (result) => {
-        state.identifying = false; fbBusy = false;
-        pushUndo("声纹反馈");   // 反馈会静默改绑大量片段，纳入撤销
-        mergeCharFields(result.characters);
+        fbBusy = false;
+        mergeCharFields(result && result.characters);   // 更新角色卡声纹计数
+        renderPool();
+        if (fbPending.length) {               // 静默期又有修正 → 先补吸收，重匹配继续延后
+          const q = fbPending.splice(0);
+          state.identifying = false;          // 短暂解冻，让补发修正能进队
+          setTimeout(() => sendCharacterFeedback(q), 120);
+          return;
+        }
+        maybeRescan(pid);                     // 修正链走完 → 打包一次全量重匹配
+      }, { quiet: true });   // 静默任务：不锁界面，用户可继续改下一段
+    } catch (e) {
+      fbBusy = false; state.identifying = false;
+      toast("声纹样本吸收失败: " + e.message, 6000);
+    }
+  }
+  function maybeRescan(pid) {
+    if (fbBusy || fbPending.length || fbQueue.length) return;   // 还有修正要吸收 → 稍后再判
+    if (!rescanDirty) { state.identifying = false; return; }    // 没有待重匹配的样本
+    rescanDirty = false;
+    rescanBusy = true;
+    state.identifying = true;
+    const zoneSamples = fbRescanSamples.splice(0);
+    api("/api/speakers/rescan", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_id: pid, samples: zoneSamples }) })
+      .then((j) => trackTask(j.task_id, async (result) => {
+        rescanBusy = false;
+        state.identifying = false;   // 整条任务链结束，解冻池落盘
+        pushUndo("声纹反馈");   // 重匹配会静默改绑大量片段，纳入撤销
         await loadAllItemData();
         renderPool(); segments.renderSegments();
         const n = (result.bound || 0) + (result.moved || 0);
         if (n > 0) toast(`已参考你的修正静默更新 ${n} 个片段（新绑定 ${result.bound || 0}，改绑 ${result.moved || 0}）`);
-        else if (result.absorbed) toast("已吸收声纹样本，其余片段暂无需更新");
-        if (fbPending.length) {                       // 期间又有修正 → 补发一批
+        if (fbPending.length) {               // 重匹配期间又有修正 → 再走一轮打包
           const q = fbPending.splice(0);
           setTimeout(() => sendCharacterFeedback(q), 120);
         }
-      }, { quiet: true });   // 静默任务：不锁界面，用户可继续改下一段
-      toast("声纹样本吸收中，其他片段将静默更新…");
-    } catch (e) {
-      state.identifying = false; fbBusy = false; fbPending = [];
-      toast("声纹反馈启动失败: " + e.message, 6000);
-    }
+      }, { quiet: true }))
+      .catch((e) => {
+        rescanBusy = false; state.identifying = false;
+        toast("声纹重匹配启动失败: " + e.message, 6000);
+      });
   }
 
   function poolCard(ch) {
@@ -436,5 +517,5 @@ export function createPool(ctx) {
            renderAutoAnalyzeBtn, toggleAutoTraining, renderAutoTrainingBtn,
            scanGaps, toggleAutoGapScan, renderAutoGapScanBtn,
            reassignSegments, createPoolCharacter,
-           mergePoolSelected, sendCharacterFeedback };
+           mergePoolSelected, sendCharacterFeedback, resetFeedbackChain };
 }

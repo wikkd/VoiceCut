@@ -11,11 +11,13 @@ from flask import Blueprint, current_app, jsonify, request
 from app import audio_ops as audio_ops_mod
 from app import autosplit as autosplit_mod
 from app import db as db_mod
+from app import emb_cache as emb_cache_mod
 from app import gptsovits as gptsovits_mod
 from app import project as project_mod
 from app import speakers as speakers_mod
 from app import subtitles as subtitles_mod
 from app import transcribe as transcribe_mod
+from app.asr_cache import AsrCache
 from app.ffmpeg_util import detect_silence, media_duration
 from app.tasks import TaskCancelled
 
@@ -126,6 +128,17 @@ def api_pool_save(project_id: str) -> object:
     chars = body.get("characters")
     if not isinstance(chars, list):
         return jsonify({"error": "characters must be a list"}), 400
+    # 整池替换来自剪辑页的内存快照，而快照可能早于训练页刚保存的素材筛选
+    # （train_exclude 只由 /api/training/roles/<id>/items 写）。不保留已存值，
+    # 任何一次池落盘（改名/识别收尾/卸载 beacon）都会把训练页的勾选悄悄抹掉
+    # ——症状：训练页勾选素材后几秒内自动弹回（同 a876bab「写回不得覆盖人工
+    # 指派」的防覆盖哲学）。
+    keep_exclude = {ch.get("id"): ch.get("train_exclude")
+                    for ch in project_mod.load_pool(c.cfg.workdir, project_id)["characters"]
+                    if ch.get("train_exclude") is not None}
+    for ch in chars:
+        if isinstance(ch, dict) and ch.get("id") in keep_exclude:
+            ch["train_exclude"] = keep_exclude[ch["id"]]
     project_mod.save_pool(c.cfg.workdir, project_id, chars)
     return jsonify({"ok": True})
 
@@ -209,12 +222,12 @@ def _autosplit_worker(c, item_id: str, body: dict) -> dict:
     if tid and c.tasks.cancelled(tid):
         raise TaskCancelled()
     if tid:
-        c.tasks.update(tid, progress=0.1, message="detecting silence")
+        c.tasks.update(tid, progress=0.1, message="检测静音…")
     silences = detect_silence(item.wav_path, threshold_db=threshold_db,
                               min_silence=min_silence)
     duration = item.duration or media_duration(item.wav_path)
     if tid:
-        c.tasks.update(tid, progress=0.5, message="splitting by silence")
+        c.tasks.update(tid, progress=0.5, message="按静音切分…")
     clips = autosplit_mod.split_by_silence(duration, silences,
                                            min_len=min_len, max_len=max_len)
     segs = [{
@@ -227,7 +240,7 @@ def _autosplit_worker(c, item_id: str, body: dict) -> dict:
     proj["segments"] = segs
     project_mod.save_project(c.cfg.workdir, item_id, proj)
     if tid:
-        c.tasks.update(tid, progress=1.0, message="done")
+        c.tasks.update(tid, progress=1.0, message="完成")
     return {"count": len(segs), "clips": clips}
 
 
@@ -283,7 +296,7 @@ def _align_speech_worker(c, item_id: str, body: dict) -> dict:
     if changed:
         project_mod.save_project(c.cfg.workdir, item_id, proj)
     if tid:
-        c.tasks.update(tid, progress=1.0, message="done")
+        c.tasks.update(tid, progress=1.0, message="完成")
     return {"ok": True, "changed": changed, "total": len(segs), "mode": mode}
 
 
@@ -302,7 +315,8 @@ def api_speakers_get(item_id: str) -> object:
 def api_speakers_generate(item_id: str) -> object:
     c = ctx()
     c.store.require(item_id)
-    tid = c.tasks.submit(_speakers_worker, c, item_id, gpu=True, kind="speakers")
+    tid = c.tasks.submit(_speakers_worker, c, item_id, gpu_small=True,
+                         kind="speakers", resume={"item_id": item_id})
     return jsonify({"task_id": tid})
 
 
@@ -349,7 +363,8 @@ def _speakers_worker(c, item_id: str) -> dict:
         subs = transcribe_mod.transcribe_timed(
             item.wav_path, language="ja", model="medium",
             progress_cb=lambda p: c.tasks.update(tid, progress=p * 0.3,
-                                                 message=f"识别字幕 {p * 100:.0f}%"))
+                                                 message=f"识别字幕 {p * 100:.0f}%"),
+            cache=AsrCache(c.cfg.workdir), item_id=item.id)
         if subs:
             subs_dir = c.cfg.workdir / "subs"
             subs_dir.mkdir(parents=True, exist_ok=True)
@@ -368,19 +383,26 @@ def _speakers_worker(c, item_id: str) -> dict:
     pool = project_mod.load_pool(c.cfg.workdir, project_id)
     label_embeds = res.get("label_embeddings") or {}
     cleaned = 0
-    # 孤儿角色：标签全部指向已删除素材、无训练模型、未被片段引用 → 清掉
+    # 孤儿角色：标签全部指向已删除素材/项目、无训练模型、未被片段引用 → 清掉。
+    # 引用保护必须扫**全项目**片段：只看本素材会漏掉其他素材正引用的角色
+    # （曾把 12 个老角色连同 4375 条片段引用一起清空）。
+    # 项目作用域老标签（p- 前缀）视为存活，交由 existing_project_ids 判定。
     orphan_ids: set = set()
     existing_ids = {it.id for it in c.store.all()}
-    pj0 = project_mod.load_project(c.cfg.workdir, item.id)
-    referenced = {seg.get("characterId") for seg in pj0["segments"]
-                  if seg.get("characterId")}
+    referenced: set = set()
+    for it in c.store.all():
+        pj0 = project_mod.load_project(c.cfg.workdir, it.id)
+        referenced |= {seg.get("characterId") for seg in pj0["segments"]
+                       if seg.get("characterId")}
     orphans = speakers_mod.orphan_characters(
-        pool["characters"], existing_ids, referenced)
+        pool["characters"], existing_ids, referenced,
+        existing_project_ids=frozenset({project_id}))
     if orphans:
         orphan_ids = {x["id"] for x in orphans}
         cleaned += len(orphans)
         pool["characters"] = [x for x in pool["characters"]
                               if x["id"] not in orphan_ids]
+    stale_ids: set = set()   # 本任务对已有角色的清理决定；MFCC/无标签时为空
     if res.get("quality") != "mfcc" and label_embeds:
         # 清理旧版本产生的“一人一窗口”垃圾角色：只删自动命名(说话人N)、仅归属
         # 本素材、从未合并(emb_count<=1)、且未训练(无 exp)的角色；清空引用它们
@@ -398,8 +420,11 @@ def _speakers_worker(c, item_id: str) -> dict:
         strong_assign, chars, _matched = speakers_mod.match_labels_strong(
             item.id, label_embeds, pool["characters"])
         remaining = {lb: e for lb, e in label_embeds.items() if lb not in strong_assign}
-        assignments, chars, created = speakers_mod.match_labels_to_pool(
+        weak_assign, chars, created = speakers_mod.match_labels_to_pool(
             item.id, remaining, chars)
+        # 强匹配的标签必须进 assignments，否则 bind_segments 只写 speakerLabel
+        # 不绑 characterId（与下方项目级识别 1424 行同款合并）。
+        assignments = {**strong_assign, **weak_assign}
         merged = max(0, len(assignments) - len(created))
     else:
         # MFCC fallback / no embeddings: one project character per label
@@ -420,7 +445,12 @@ def _speakers_worker(c, item_id: str) -> dict:
             assignments[lb] = cid
             created.append(cid)
         merged = 0
-    project_mod.save_pool(c.cfg.workdir, project_id, chars)
+    # 识别期间的改名/配色不能被任务开始时的旧池快照盖回（历史 bug：角色池无法
+    # 改名）。识别对已有角色拥有的字段只有 speakerLabels/embedding/emb_count；
+    # 新建角色追加、孤儿/stale 清理仍按本任务的决定生效。
+    chars = _merge_pool_fields(
+        c, project_id, chars, fields=("speakerLabels", "embedding", "emb_count"),
+        append_new=True, drop_ids=orphan_ids | stale_ids)
     char_of_label = {lb: cid for lb, cid in assignments.items()}
     proj = project_mod.load_project(c.cfg.workdir, item.id)
     # 有字幕但零片段：按字幕行补生成片段，识别结果才有"片段 + 试听"
@@ -466,33 +496,88 @@ def api_project_speakers_generate(project_id: str) -> object:
     return jsonify({"task_id": tid})
 
 
-@bp.post("/api/speakers/feedback")
-def api_speakers_feedback() -> object:
-    """声纹反馈：用户人工修正的片段作为样本并入角色质心，并静默重匹配
-    项目内其他片段（locked 人工锁定片段永不改动）。"""
-    c = ctx()
-    body = request.get_json(force=True) or {}
-    project_id = body.get("project_id")
-    samples = body.get("samples") or []
-    if not project_id or db_mod.fetch_project_record(
-            db_mod.get_conn(c.cfg.workdir), project_id) is None:
-        return jsonify({"error": "project not found"}), 404
+def _clean_feedback_samples(body: dict) -> list:
+    """校验/规整声纹反馈样本列表（item_id/seg_id/character_id/start/end），坏的丢弃。"""
     clean = []
-    for sp in samples:
+    for sp in body.get("samples") or []:
         try:
             clean.append({"item_id": str(sp["item_id"]), "seg_id": str(sp["seg_id"]),
                           "character_id": str(sp["character_id"]),
                           "start": float(sp["start"]), "end": float(sp["end"])})
         except (KeyError, TypeError, ValueError):
             continue
+    return clean
+
+
+@bp.post("/api/speakers/feedback")
+def api_speakers_feedback() -> object:
+    """声纹反馈（一站式旧入口）：样本吸收 + 静默重匹配一次完成。
+
+    前端已拆分为 /absorb（打包吸收）+ /rescan（静默后一次全量比对），
+    本入口保留给兼容调用方与诊断脚本。"""
+    c = ctx()
+    body = request.get_json(force=True) or {}
+    project_id = body.get("project_id")
+    if not project_id or db_mod.fetch_project_record(
+            db_mod.get_conn(c.cfg.workdir), project_id) is None:
+        return jsonify({"error": "project not found"}), 404
+    clean = _clean_feedback_samples(body)
     if not clean:
         return jsonify({"error": "无有效样本"}), 400
-    tid = c.tasks.submit(_speakers_feedback_worker, c, project_id, clean, gpu=True)
+    # 缓存已暖 → 小任务走 CPU 池（不排在 whisper/demucs 长任务后面）；
+    # 冷缓存首轮是全量声纹扫描，走 GPU 小任务副道（与 whisper/demucs 并行）
+    warm = _emb_cache_warm(c, project_id)
+    tid = c.tasks.submit(_speakers_feedback_worker, c, project_id, clean,
+                         use_cpu_embed=warm, gpu_small=not warm,
+                         kind="feedback",
+                         resume={"project_id": project_id, "samples": clean})
+    return jsonify({"task_id": tid})
+
+
+@bp.post("/api/speakers/absorb")
+def api_speakers_absorb() -> object:
+    """样本吸收（不重匹配）：把静默期打包的一批修正并入角色质心。
+
+    1~N 个单窗前向 + 质心运行平均，恒走 CPU 池；全量重匹配由前端在修正
+    彻底安静后单独调用 /rescan——多轮修正只做一次全量比对。"""
+    c = ctx()
+    body = request.get_json(force=True) or {}
+    project_id = body.get("project_id")
+    if not project_id or db_mod.fetch_project_record(
+            db_mod.get_conn(c.cfg.workdir), project_id) is None:
+        return jsonify({"error": "project not found"}), 404
+    clean = _clean_feedback_samples(body)
+    if not clean:
+        return jsonify({"error": "无有效样本"}), 400
+    tid = c.tasks.submit(_speakers_absorb_worker, c, project_id, clean, gpu=False,
+                         kind="absorb",
+                         resume={"project_id": project_id, "samples": clean})
+    return jsonify({"task_id": tid})
+
+
+@bp.post("/api/speakers/rescan")
+def api_speakers_rescan() -> object:
+    """静默重匹配（不吸收）：用池内当前质心（已含此前全部吸收的样本）做
+    一次全量比对 + 写回。samples 仅提供 ±10s 排除区，可为空。"""
+    c = ctx()
+    body = request.get_json(force=True) or {}
+    project_id = body.get("project_id")
+    if not project_id or db_mod.fetch_project_record(
+            db_mod.get_conn(c.cfg.workdir), project_id) is None:
+        return jsonify({"error": "project not found"}), 404
+    samples = _clean_feedback_samples(body)
+    warm = _emb_cache_warm(c, project_id)
+    tid = c.tasks.submit(_speakers_rescan_worker, c, project_id, samples,
+                         use_cpu_embed=warm, gpu_small=not warm,
+                         kind="rescan",
+                         resume={"project_id": project_id, "samples": samples})
     return jsonify({"task_id": tid})
 
 
 def _merge_pool_fields(c, project_id: str, chars: list,
-                       fields: tuple = ("embedding", "emb_count")) -> list:
+                       fields: tuple = ("embedding", "emb_count"),
+                       append_new: bool = False,
+                       drop_ids=None) -> list:
     """后台任务写池防覆盖：把任务内变更的字段并入**落盘时刻的最新池**再保存。
 
     声纹反馈 / 空白区补扫等静默任务运行期间用户可继续编辑角色池（改名、
@@ -501,12 +586,25 @@ def _merge_pool_fields(c, project_id: str, chars: list,
     最新池，只按角色 id 并入本任务拥有的字段（默认 embedding/emb_count），
     其余字段一律以最新池为准；任务期间被删除的角色直接丢弃其声纹更新。
     返回写回后的最新角色列表（供任务 result 使用，前端据此刷新声纹计数）。
+
+    append_new: 任务**新建**的角色（最新池里还没有 id）追加进池——识别类任务
+    会建新角色，反馈/补扫不会。新角色的 name 取自标签，用户从未见过，无覆盖问题。
+    drop_ids: 本任务明确清理掉的角色 id（孤儿/stale），从最新池中一并移除——
+    清理是任务的决定，不能因「合并不删」而复活。
     """
     fresh = project_mod.load_pool(c.cfg.workdir, project_id)
     by_id = {ch["id"]: ch for ch in fresh["characters"]}
+    if drop_ids:
+        fresh["characters"] = [c for c in fresh["characters"] if c.get("id") not in drop_ids]
+        by_id = {ch["id"]: ch for ch in fresh["characters"]}
     for ch in chars:
+        if drop_ids and ch.get("id") in drop_ids:
+            continue
         dst = by_id.get(ch.get("id"))
         if dst is None:
+            if append_new:
+                fresh["characters"].append(ch)
+                by_id[ch["id"]] = ch
             continue
         for k in fields:
             if k in ch:
@@ -515,12 +613,73 @@ def _merge_pool_fields(c, project_id: str, chars: list,
     return fresh["characters"]
 
 
-def _speakers_feedback_worker(c, project_id: str, samples: list) -> dict:
-    tid = c.tasks.current_task_id()
-    pool = project_mod.load_pool(c.cfg.workdir, project_id)
-    chars = pool["characters"]
-    emb_fn = speakers_mod._pick_embed_fn()
-    # 1) 样本声纹并入角色质心（仅收样本段各自的角色）
+def _emb_cache_warm(c, project_id: str) -> bool:
+    """项目是否已有段级声纹缓存：有 → 反馈/补扫小任务走 CPU 池。
+
+    冷缓存的首轮反馈/补扫是全量声纹扫描，GPU 批量快一个量级，留给 GPU 池；
+    暖缓存后每轮只有零星新段要算，CPU 池足够（同模型 CPU 实例）且完全不
+    排队。resolve_embedder_tag 返回进程冻结的源（加载前即可预测）——比旧
+    embedder_tag()（加载前恒空）判定更准。
+    """
+    tag = speakers_mod.resolve_embedder_tag()
+    if not tag:
+        return False
+    item_ids = [it.id for it in c.store.by_project(project_id)]
+    if not item_ids:
+        return False
+    conn = db_mod.get_conn(c.cfg.workdir)
+    with db_mod.lock():
+        q = ("SELECT COUNT(*) AS n FROM seg_embeddings "
+             "WHERE model=? AND item_id IN (%s)" % ",".join("?" * len(item_ids)))
+        row = conn.execute(q, (tag, *item_ids)).fetchone()
+    return bool(row and row["n"])
+
+
+# 静默重匹配的「附近」排除区半径（秒）：样本段前后各 span 秒内的片段不改绑。
+# 用户连续修正常发生在同一片区域，重匹配若立刻改绑旁边的片段，会干扰用户
+# 正在进行的编辑（前端另有 10s 防抖，本常量负责任务真正运行时的兜底）。
+_FEEDBACK_NEARBY_SPAN = 10.0
+
+
+def _sample_zones(samples: list, item_id: str,
+                  span: float = _FEEDBACK_NEARBY_SPAN) -> list:
+    """同一素材内全部样本段的 [start-span, end+span] 排除区。"""
+    out: list = []
+    for sp in samples or []:
+        if sp.get("item_id") != item_id:
+            continue
+        try:
+            out.append((float(sp["start"]) - span, float(sp["end"]) + span))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _seg_in_zones(start: float, end: float, zones: list) -> bool:
+    """片段区间与任一排除区相交即视为「样本附近」。"""
+    return any(start < hi and end > lo for lo, hi in zones)
+
+
+def _voiceprint_gate(c, project_id: str) -> tuple[str, str]:
+    """声纹写路径的跨空间守卫：返回 (tag, mismatch_reason)。
+
+    tag = 本进程将采用的 embedder 源（构造缓存键用）；mismatch 非空表示池内
+    质心的空间（池的 emb_model tag）与它不一致——典型于闲置进化运行/收养窗口。
+    此时吸收/重扫宁可整体跳过声纹写，也不把 A 空间嵌入并进 B 空间质心
+    （不同模型的嵌入向量空间互不可比）。池未记录 tag（老池/空池）视为兼容。
+    """
+    tag = speakers_mod.resolve_embedder_tag()
+    pool_model = project_mod.get_pool_emb_model(c.cfg.workdir, project_id)
+    if pool_model and pool_model != tag:
+        return tag, f"pool-model={pool_model} current={tag}"
+    return tag, ""
+
+
+def _absorb_samples(c, chars: list, samples: list, store, emb_fn) -> tuple[list, int]:
+    """样本声纹并入角色质心（纯助手；返回 (新池, 吸收数)）。
+
+    区间级缓存命中时连整素材解码都不发生；前向设备由 emb_fn 决定。
+    """
     n_absorbed = 0
     for sp in samples:
         if not any(ch["id"] == sp["character_id"] for ch in chars):
@@ -529,18 +688,31 @@ def _speakers_feedback_worker(c, project_id: str, samples: list) -> dict:
         if item is None or not item.wav_path or not Path(item.wav_path).exists():
             continue
         try:
-            mono, sr = speakers_mod.read_mono16k(item.wav_path)
-            emb = emb_fn(mono, sr, sp["start"], sp["end"])
+            sig = store.sig(item.wav_path)
+
+            def _compute(it=item, s0=sp["start"], e0=sp["end"]):
+                mono, sr = speakers_mod.read_mono16k(it.wav_path)
+                return emb_fn(mono, sr, s0, e0)
+
+            emb = speakers_mod.emb_with_cache(store, sp["item_id"], sig,
+                                              sp["start"], sp["end"], emb_fn, _compute)
         except Exception:
             emb = None
         if emb is None:
             continue
         chars = speakers_mod.absorb_character_sample(chars, sp["character_id"], emb)
         n_absorbed += 1
-    if not n_absorbed:
-        return {"absorbed": 0, "bound": 0, "moved": 0, "characters": chars}
-    # 2) 静默重匹配：项目内全部素材的片段逐段重算声纹比对池质心
-    #    （识别 worker 同款GPU路径；locked/mixed 段在 rescan 内部跳过）
+    return chars, n_absorbed
+
+
+def _rescan_and_writeback(c, project_id: str, chars: list, samples: list,
+                          store, emb_fn, progress_cb) -> dict:
+    """静默重匹配 + 写回：项目内全部素材逐段比对池质心。
+
+    样本段自身与样本 ±10s 排除区内的片段不动，locked 永不改动；统一写回出口
+    `_save_writeback` 在 db 锁内重读磁盘收敛并发窗口。
+    """
+    tid = c.tasks.current_task_id()
     items = [it for it in c.store.by_project(project_id)
              if it.wav_path and Path(it.wav_path).exists()]
     sources = []
@@ -549,40 +721,269 @@ def _speakers_feedback_worker(c, project_id: str, samples: list) -> dict:
         sources.append({"item_id": it.id, "wav_path": it.wav_path,
                         "segments": pj["segments"]})
     changes, stats = speakers_mod.rescan_assignments(
-        sources, chars,
-        progress_cb=lambda p: c.tasks.update(tid, progress=0.1 + p * 0.85,
-                                             message=f"声纹重匹配 {p * 100:.0f}%"),
+        sources, chars, emb_store=store, emb_fn=emb_fn,
+        progress_cb=progress_cb,
         cancelled_cb=lambda: c.tasks.cancelled(tid))
-    # 3) 写回（样本段自身用 sample_keys 双保险排除：其 locked 标记可能尚未落盘）
+    # 写回（样本段自身用 sample_keys 双保险排除：其 locked 标记可能尚未落盘）
     sample_keys = {(sp["item_id"], sp["seg_id"]) for sp in samples}
     per_item: dict[str, dict[str, str]] = {}
     for (item_id, seg_id), cid in changes.items():
         if (item_id, seg_id) in sample_keys:
             continue
         per_item.setdefault(item_id, {})[seg_id] = cid
-    touched = 0
+    touched = applied = moved_n = skipped_nearby = 0
     for it in items:
         segmap = per_item.get(it.id)
         if not segmap:
             continue
+        zones = _sample_zones(samples, it.id)
         pj = project_mod.load_project(c.cfg.workdir, it.id)
         changed = False
         for seg in pj["segments"]:
             new_cid = segmap.get(seg.get("id"))
-            if new_cid and seg.get("characterId") != new_cid and not seg.get("locked"):
-                seg["characterId"] = new_cid
-                changed = True
+            if not new_cid or seg.get("characterId") == new_cid:
+                continue
+            if seg.get("locked"):
+                continue
+            if _seg_in_zones(float(seg.get("start") or 0),
+                             float(seg.get("end") or 0), zones):
+                skipped_nearby += 1        # 样本附近：用户可能还在改，不动
+                continue
+            moved_n += 1 if seg.get("characterId") else 0
+            seg["characterId"] = new_cid
+            applied += 1
+            changed = True
         if changed:
-            # 上面 546 行的 locked 判定读的是本次 load（时刻 542）的快照：用户此刻
-            # 若正在落盘同一素材的人工指派，仍会撞进 542…550 的窗口。统一写回出口
-            # 在 db 锁内重读磁盘收敛 locked，把窗口压到 0。
             _save_writeback(c, it.id, pj)
             touched += 1
+    # bound/moved 报实际写回数（rescan 层统计含 nearby 跳过与写回时已 locked 的段）
+    return {"absorbed": 0, "bound": applied - moved_n, "moved": moved_n,
+            "scanned": stats["scanned"], "skipped": stats["skipped"],
+            "skipped_nearby": skipped_nearby,
+            "items_touched": touched, "characters": chars}
+
+
+def _speakers_feedback_worker(c, project_id: str, samples: list,
+                              use_cpu_embed: bool = False) -> dict:
+    """一站式旧入口：吸收 + 重匹配一次完成（前端已拆分为 absorb/rescan 两步，
+    本 worker 保留给兼容调用方与诊断脚本）。"""
+    pool = project_mod.load_pool(c.cfg.workdir, project_id)
+    chars = pool["characters"]
+    # use_cpu_embed：缓存已暖时路由把本任务放进 CPU 池并置 True——用同模型
+    # CPU 实例求声纹，不占 GPU 队列（冷缓存首轮仍走 GPU 全量扫）。
+    emb_fn = (speakers_mod._ecapa_embedding_cpu if use_cpu_embed
+              else speakers_mod._pick_embed_fn())
+    tag, mismatch = _voiceprint_gate(c, project_id)
+    if mismatch:
+        return {"absorbed": 0, "bound": 0, "moved": 0, "characters": chars,
+                "skipped_voiceprint": mismatch}
+    # 段级声纹缓存：重匹配/吸收只算新出现的区间，稳态下进化秒级跟上人工修正
+    store = emb_cache_mod.EmbStore(c.cfg.workdir, tag)
+    chars, n_absorbed = _absorb_samples(c, chars, samples, store, emb_fn)
+    if not n_absorbed:
+        return {"absorbed": 0, "bound": 0, "moved": 0, "characters": chars}
+    tid = c.tasks.current_task_id()
+    out = _rescan_and_writeback(
+        c, project_id, chars, samples, store, emb_fn,
+        progress_cb=lambda p: c.tasks.update(tid, progress=0.1 + p * 0.85,
+                                             message=f"声纹重匹配 {p * 100:.0f}%"))
+    # 只并入声纹字段到最新池：任务期间用户的改名/配色不被旧快照回滚
+    out["characters"] = _merge_pool_fields(c, project_id, chars)
+    out["absorbed"] = n_absorbed
+    return out
+
+
+def _speakers_absorb_worker(c, project_id: str, samples: list) -> dict:
+    """吸收-only：把静默期打包的一批修正并入角色质心，**不做重匹配**。
+
+    前端把连续修正打包成分批吸收；等修正彻底安静后单独发一次
+    `_speakers_rescan_worker`——多轮修正只做一次全量比对，不再有
+    「下一个任务重复上一个任务的全量重匹配」。
+    """
+    pool = project_mod.load_pool(c.cfg.workdir, project_id)
+    chars = pool["characters"]
+    tag, mismatch = _voiceprint_gate(c, project_id)
+    if mismatch:
+        return {"absorbed": 0, "characters": chars,
+                "skipped_voiceprint": mismatch}
+    store = emb_cache_mod.EmbStore(c.cfg.workdir, tag)
+    # 吸收是 1~N 个单窗前向，CPU 实例足够（命中缓存时几乎为零）
+    chars, n_absorbed = _absorb_samples(c, chars, samples, store,
+                                        speakers_mod._ecapa_embedding_cpu)
+    if not n_absorbed:
+        return {"absorbed": 0, "characters": chars}
+    # 合并前复核：吸收期间源被切换（闲置进化收养）→ 丢弃声纹合并，防跨空间污染
+    _, mismatch = _voiceprint_gate(c, project_id)
+    if mismatch:
+        return {"absorbed": n_absorbed, "characters": pool["characters"],
+                "skipped_voiceprint": mismatch}
     # 只并入声纹字段到最新池：任务期间用户的改名/配色不被旧快照回滚
     chars = _merge_pool_fields(c, project_id, chars)
-    return {"absorbed": n_absorbed, "bound": stats["bound"], "moved": stats["moved"],
-            "scanned": stats["scanned"], "skipped": stats["skipped"],
-            "items_touched": touched, "characters": chars}
+    return {"absorbed": n_absorbed, "characters": chars}
+
+
+def _speakers_rescan_worker(c, project_id: str, samples: list,
+                            use_cpu_embed: bool = False) -> dict:
+    """重匹配-only：用池内**当前质心**（已含此前全部吸收的样本）做一次全量
+    比对 + 写回。samples 仅提供 ±10s 排除区（自上次重匹配以来的吸收批次）。"""
+    pool = project_mod.load_pool(c.cfg.workdir, project_id)
+    chars = pool["characters"]
+    tag, mismatch = _voiceprint_gate(c, project_id)
+    if mismatch:
+        return {"absorbed": 0, "bound": 0, "moved": 0, "characters": chars,
+                "skipped_voiceprint": mismatch}
+    store = emb_cache_mod.EmbStore(c.cfg.workdir, tag)
+    emb_fn = (speakers_mod._ecapa_embedding_cpu if use_cpu_embed
+              else speakers_mod._pick_embed_fn())
+    tid = c.tasks.current_task_id()
+    return _rescan_and_writeback(
+        c, project_id, chars, samples, store, emb_fn,
+        progress_cb=lambda p: c.tasks.update(tid, progress=p,
+                                             message=f"声纹重匹配 {p * 100:.0f}%"))
+
+
+# ── 闲置进化：无人使用时把项目声纹底座升级到最强模型 ──────────
+
+def _rebuild_centroids(c, chars: list, sources: list, store, emb_fn,
+                       progress_cb=None, cancelled_cb=None) -> list | None:
+    """在 emb_fn 的新空间重建全部角色质心：新质心 = 其当前指派段嵌入的均值。
+
+    区间键与 rescan 完全一致（seg 的 (start,end)），本阶段算过的嵌入在精修
+    阶段全部缓存命中——两阶段合计每个区间只前向一次。质心取均值与识别/吸收
+    的运行平均同构。无指派段的角色清空声纹：旧空间质心留在新空间只会制造
+    误绑，等后续人工修正重新吸收。取消时返回 None，调用方不得落任何新空间写入。
+    """
+    import numpy as np
+
+    acc: dict[str, list] = {}
+    total = sum(len(s.get("segments") or []) for s in sources) or 1
+    done = 0
+    char_ids = {ch.get("id") for ch in chars}
+    for src in sources:
+        segs = src.get("segments") or []
+        done += len(segs)
+        if not src.get("wav_path") or not Path(src["wav_path"]).exists():
+            continue
+        rows = []
+        for seg in segs:
+            cid = seg.get("characterId")
+            if not seg.get("id") or cid not in char_ids:
+                continue
+            rows.append((cid, (float(seg.get("start") or 0),
+                               float(seg.get("end") or 0))))
+        if not rows:
+            continue
+        if cancelled_cb and cancelled_cb():
+            return None
+        mono, sr = speakers_mod.read_mono16k(src["wav_path"])
+        ranges = [rng for _, rng in rows]
+        wav_sig = store.sig(src["wav_path"])
+        cached: dict = {}
+        if wav_sig:
+            try:
+                cached = store.load(src["item_id"], wav_sig, ranges)
+            except Exception:  # noqa: BLE001  缓存读失败 ≡ 未命中
+                cached = {}
+        missing = [rng for rng in ranges if rng not in cached]
+        try:
+            embs = speakers_mod.embed_ranges(emb_fn, mono, sr, missing)
+        except Exception:  # noqa: BLE001  模型/批量不可用 → 该段视作无嵌入
+            embs = [None] * len(missing)
+        if wav_sig:
+            try:
+                store.save(src["item_id"], wav_sig,
+                           [(rng, e) for rng, e in zip(missing, embs, strict=False)
+                            if e is not None])
+            except Exception:  # noqa: BLE001  缓存写失败不影响本轮
+                pass
+        emb_by_rng = dict(zip(missing, embs, strict=False))
+        emb_by_rng.update(cached)
+        for cid, rng in rows:
+            e = emb_by_rng.get(rng)
+            if e is not None:
+                acc.setdefault(cid, []).append(np.asarray(e, dtype=np.float64))
+        if progress_cb:
+            progress_cb(min(1.0, done / total))
+    out = []
+    for ch in chars:
+        ch = dict(ch)
+        es = acc.get(ch.get("id")) or []
+        if es:
+            ch["embedding"] = speakers_mod.embedding_to_b64(
+                np.mean(np.stack(es), axis=0))
+            ch["emb_count"] = len(es)
+        else:
+            ch["embedding"] = None
+            ch["emb_count"] = 0
+        out.append(ch)
+    return out
+
+
+def _idle_evolve_worker(c, project_id: str) -> dict:
+    """闲置进化：用更强模型重建整个项目的声纹底座（守护线程触发，回来即取消）。
+
+    ① build_strong_embedder 私有强源实例（首次需下载 ~90MB；不动全局，运行
+    期间用户回来触发的吸收/重扫仍走旧空间，互不污染）；② _rebuild_centroids
+    在新空间重建全部质心；③ _rescan_and_writeback 精修写回（locked 永不动、
+    排除区、改名保护全继承）；④ 收养顺序刻意为 adopt（切冻结源）→ 合并池 →
+    记 tag：adopt 与记 tag 之间的窗口里跨空间守卫会让吸收自动暂停，任何时刻
+    池 tag 与质心空间都不矛盾。中途取消/失败不收养、不记 tag，旧空间照常；
+    已写盘的指派变更保留（它们本身是更高质量的归属，不依赖向量空间）。
+    """
+    tid = c.tasks.current_task_id()
+    pool = project_mod.load_pool(c.cfg.workdir, project_id)
+    chars = [dict(ch) for ch in pool["characters"] if ch.get("id")]
+    target = speakers_mod.strong_target()
+    if not chars:
+        project_mod.set_pool_emb_model(c.cfg.workdir, project_id, target)
+        return {"ok": True, "skipped": "empty-pool", "model": target}
+    if project_mod.get_pool_emb_model(c.cfg.workdir, project_id) == target:
+        return {"ok": True, "skipped": "already-upgraded", "model": target}
+    try:
+        model, src = speakers_mod.build_strong_embedder()
+    except Exception as exc:  # noqa: BLE001  下载失败/离线 → 守护线程按项目退避
+        return {"ok": False, "error": f"强源模型不可用: {exc}"}
+    short = src.split("/")[-1]
+    cancelled = {"hit": False}
+
+    def _cancelled() -> bool:
+        if c.tasks.cancelled(tid):
+            cancelled["hit"] = True
+            return True
+        return False
+
+    def _prog(lo: float, hi: float):
+        def _cb(p: float) -> None:
+            c.tasks.update(tid, progress=lo + p * (hi - lo),
+                           message=f"闲置进化({short}): {p * 100:.0f}%")
+        return _cb
+
+    emb_fn = speakers_mod.make_private_embed_fn(model)
+    store = emb_cache_mod.EmbStore(c.cfg.workdir, src)
+    items = [it for it in c.store.by_project(project_id)
+             if it.wav_path and Path(it.wav_path).exists()]
+    sources = []
+    for it in items:
+        pj = project_mod.load_project(c.cfg.workdir, it.id)
+        sources.append({"item_id": it.id, "wav_path": it.wav_path,
+                        "segments": pj.get("segments") or []})
+    new_chars = _rebuild_centroids(c, chars, sources, store, emb_fn,
+                                   progress_cb=_prog(0.05, 0.6),
+                                   cancelled_cb=_cancelled)
+    if new_chars is None or cancelled["hit"]:
+        return {"ok": False, "cancelled": True}
+    out = _rescan_and_writeback(
+        c, project_id, new_chars, [], store, emb_fn,
+        progress_cb=_prog(0.6, 0.95))
+    if cancelled["hit"]:
+        return {"ok": False, "cancelled": True}
+    speakers_mod.adopt_embedder(model, src)
+    chars = _merge_pool_fields(c, project_id, new_chars)
+    project_mod.set_pool_emb_model(c.cfg.workdir, project_id, src)
+    c.tasks.update(tid, progress=1.0, message=f"闲置进化完成: {short}")
+    return {"ok": True, "model": src, "characters": chars,
+            "bound": out.get("bound", 0), "moved": out.get("moved", 0),
+            "items_touched": out.get("items_touched", 0)}
 
 
 # ── 空白区补扫（模型自我进化） ──────────────────────────────
@@ -602,11 +1003,19 @@ def api_speakers_scan_gaps() -> object:
     if not project_id or db_mod.fetch_project_record(
             db_mod.get_conn(c.cfg.workdir), project_id) is None:
         return jsonify({"error": "project not found"}), 404
+    warm = _emb_cache_warm(c, project_id)
     tid = c.tasks.submit(
         _speakers_gapscan_worker, c, project_id,
         float(body.get("min_dur") or 0.6), float(body.get("max_dur") or 15.0),
         float(body.get("bind_thr") or 0.80), float(body.get("bind_margin") or 0.05),
-        int(body.get("limit") or 40), gpu=True, kind="gapscan")
+        int(body.get("limit") or 40), use_cpu_embed=warm,
+        gpu_small=not warm, kind="gapscan",
+        resume={"project_id": project_id,
+                "min_dur": float(body.get("min_dur") or 0.6),
+                "max_dur": float(body.get("max_dur") or 15.0),
+                "bind_thr": float(body.get("bind_thr") or 0.80),
+                "bind_margin": float(body.get("bind_margin") or 0.05),
+                "limit": int(body.get("limit") or 40)})
     return jsonify({"task_id": tid})
 
 
@@ -639,13 +1048,22 @@ def _clip_ranges(ranges: list, spans: list, min_len: float = 0.05) -> list:
 
 
 def _speakers_gapscan_worker(c, project_id: str, min_dur: float, max_dur: float,
-                             bind_thr: float, bind_margin: float, limit: int) -> dict:
+                             bind_thr: float, bind_margin: float, limit: int,
+                             use_cpu_embed: bool = False) -> dict:
     import numpy as np
 
     tid = c.tasks.current_task_id()
     pool = project_mod.load_pool(c.cfg.workdir, project_id)
     chars = pool["characters"]
-    emb_fn = speakers_mod._pick_embed_fn()
+    tag, mismatch = _voiceprint_gate(c, project_id)
+    if mismatch:
+        return {"added": [], "bound": 0, "pending": 0, "characters": chars,
+                "skipped_voiceprint": mismatch}
+    # use_cpu_embed：缓存已暖时走 CPU 池 + CPU 声纹实例（不占 GPU 队列）
+    emb_fn = (speakers_mod._ecapa_embedding_cpu if use_cpu_embed
+              else speakers_mod._pick_embed_fn())
+    # 段级声纹缓存：补扫重跑时已算过的候选区间不再过 GPU
+    store = emb_cache_mod.EmbStore(c.cfg.workdir, tag)
 
     def _cents(characters: list) -> list:
         out = []
@@ -682,6 +1100,7 @@ def _speakers_gapscan_worker(c, project_id: str, min_dur: float, max_dur: float,
         if not cands:
             continue
         mono, sr = speakers_mod.read_mono16k(it.wav_path)
+        sig = store.sig(it.wav_path)
         news = []
         for a, b in cands:
             if len(added) + len(news) >= limit:
@@ -689,7 +1108,9 @@ def _speakers_gapscan_worker(c, project_id: str, min_dur: float, max_dur: float,
             if c.tasks.cancelled(tid):
                 break
             try:
-                emb = emb_fn(mono, sr, a, b)
+                emb = speakers_mod.emb_with_cache(
+                    store, it.id, sig, a, b, emb_fn,
+                    lambda a=a, b=b: emb_fn(mono, sr, a, b))
             except Exception:
                 emb = None
             cid = None
@@ -749,7 +1170,9 @@ def submit_project_analyze(c, project_id: str, *, force: bool = False,
                 c.auto_analyze_pending[project_id] = True
                 return existing
         tid = c.tasks.submit(_project_speakers_worker, c, project_id, reset,
-                             gpu=True, kind="speakers")
+                             gpu_small=True, kind="speakers",
+                             resume={"project_id": project_id,
+                                     "reset": bool(reset)})
         c.auto_analyze_tasks[project_id] = tid
         return tid
 
@@ -812,7 +1235,9 @@ def _maybe_auto_pipeline(c, project_id: str, result: dict) -> dict:
                 continue   # 已有训练/试听任务在排队
         try:
             c.tasks.submit(_auto_role_worker, c, project_id, dict(role),
-                           gpu=True, kind="train")
+                           gpu=True, kind="train",
+                           resume={"auto": True, "project_id": project_id,
+                                   "role": dict(role)})
             submitted += 1
         except Exception as exc:  # noqa: BLE001
             c.log.warning("auto pipeline role %s submit failed: %s", role_id, exc)
@@ -954,7 +1379,8 @@ def _project_speakers_run(c, project_id: str, reset: bool = False) -> dict:
                 subs = transcribe_mod.transcribe_timed(
                     item.wav_path, language="ja", model="medium",
                     progress_cb=lambda p: c.tasks.update(tid, progress=p * 0.2,
-                                                         message=f"识别字幕 {p * 100:.0f}%"))
+                                                         message=f"识别字幕 {p * 100:.0f}%"),
+                    cache=AsrCache(c.cfg.workdir), item_id=item.id)
             except FileNotFoundError:
                 continue  # 素材在识别中途被删除
             if subs:
@@ -986,7 +1412,9 @@ def _project_speakers_run(c, project_id: str, reset: bool = False) -> dict:
         pj = project_mod.load_project(c.cfg.workdir, it.id)
         referenced |= {seg.get("characterId") for seg in pj["segments"]
                        if seg.get("characterId")}
-    orphans = speakers_mod.orphan_characters(chars, existing_ids, referenced)
+    orphan_ids: set = set()   # 本任务对已有角色的清理决定；无孤儿时为空
+    orphans = speakers_mod.orphan_characters(chars, existing_ids, referenced,
+                                             existing_project_ids=frozenset({project_id}))
     if orphans:
         orphan_ids = {x["id"] for x in orphans}
         cleaned += len(orphans)
@@ -1035,7 +1463,12 @@ def _project_speakers_run(c, project_id: str, reset: bool = False) -> dict:
             assignments[lb] = cid
             created.append(cid)
         merged = 0
-    project_mod.save_pool(c.cfg.workdir, project_id, chars)
+    # 识别期间的改名/配色不能被任务开始时的旧池快照盖回（历史 bug：角色池无法
+    # 改名）。识别对已有角色拥有的字段只有 speakerLabels/embedding/emb_count；
+    # 新建角色追加、孤儿/stale 清理仍按本任务的决定生效。
+    chars = _merge_pool_fields(
+        c, project_id, chars, fields=("speakerLabels", "embedding", "emb_count"),
+        append_new=True, drop_ids=orphan_ids | stale_ids)
     char_of_label = {lb: cid for lb, cid in assignments.items()}
     # 4) 逐素材写回 speaker_segments 并重绑定片段
     total_segs = 0

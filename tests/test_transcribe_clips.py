@@ -77,3 +77,38 @@ def test_cancelled_raises(monkeypatch, tmp_path: Path) -> None:
     wav.write_bytes(b"x")
     with pytest.raises(TaskCancelled):
         transcribe.transcribe_clips_full(wav, [(0, 1)], cancelled_cb=lambda: True)
+
+
+# ── _map_words_to_clips（二分实现）──────────────────────────
+def test_map_boundaries_and_degenerate() -> None:
+    words = [(2.0, 3.0, "う"), (0.9, 1.1, "あ"), (1.9, 2.1, "い")]  # mids 2.5, 1.0, 2.0
+    # 中点 == clip 起点 → 归入；== 终点 → 不归入（与旧扫描一致）
+    assert transcribe._map_words_to_clips(words, [(1.0, 2.0), (2.0, 3.0), (5.0, 6.0)]) \
+        == ["あ", "いう", ""]
+    assert transcribe._map_words_to_clips([], [(0, 10)]) == [""]
+    assert transcribe._map_words_to_clips([(0, 1, "x")], []) == []
+    # 坏 clip（起点大于终点）→ 空，不抛异常
+    assert transcribe._map_words_to_clips([(0.0, 1.0, "x")], [(5.0, 3.0)]) == [""]
+
+
+def test_map_equivalent_to_naive_scan() -> None:
+    import random
+
+    rng = random.Random(42)
+    t, words = 0.0, []
+    for _ in range(300):
+        dur = rng.uniform(0.1, 0.8)
+        words.append((t, t + dur, f"w{len(words)}"))
+        t += dur + rng.uniform(0.0, 0.3)
+    clips = []
+    for _ in range(80):
+        cs = rng.uniform(0, t)
+        clips.append((cs, cs + rng.uniform(0.2, 2.0)))
+
+    def naive():
+        out = []
+        for cs, ce in clips:
+            out.append("".join(w for ws, we, w in words if cs <= (ws + we) / 2.0 < ce))
+        return out
+
+    assert transcribe._map_words_to_clips(words, clips) == naive()

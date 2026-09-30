@@ -31,12 +31,28 @@ import os
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
+from app.tasks import _tune_background_thread
+
 TARGET_SR = 16000
 _RMS_GATE_DB = -45.0
+
+# 共享的单线程预解码池（进程级懒加载，一条后台线程常驻，同任务池性质）。
+# 用途：多素材扫描时把「下一个素材的 ffmpeg 解码（CPU，秒级）」与「当前素材
+# 的 GPU 批量前向」重叠，消除 GPU 空档。read_mono16k 自带缓存，预解码即预热。
+_PF_POOL: ThreadPoolExecutor | None = None
+
+
+def _pf_pool() -> ThreadPoolExecutor:
+    global _PF_POOL
+    if _PF_POOL is None:
+        _PF_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vc-decode",
+                                      initializer=_tune_background_thread)
+    return _PF_POOL
 
 # Sliding window used to sub-sample each subtitle.  The per-subtitle windows are
 # then AVERAGED into one stable subtitle embedding before clustering (short
@@ -68,6 +84,10 @@ def _init_runtime() -> None:
 
 _EMBEDDER = None
 _EMBEDDER_NAME = "ecapa"  # 实际加载成功的模型短名（eres2net-voxceleb / ecapa-voxceleb / ...）
+_EMBEDDER_SRC = ""        # 实际加载成功的模型源全名（声纹缓存键的一部分，见 app/emb_cache.py）
+_EMBEDDER_CPU = None      # CPU 池专用 embedder 实例（小任务，见 _load_embedder_cpu）
+_EMBEDDER_CPU_SRC = ""    # CPU 实例实际加载的源（缓存键/空间一致性用它，见 resolve_embedder_tag）
+_frozen_src = ""          # 进程级一次性的源决定（GPU/CPU/缓存键全部跟随，见 resolve_embedder_tag）
 
 # 优先尝试的说话人模型（更强在前；需要联网/缓存下载，失败自动回退到下一个）。
 # ERES2Net 对噪声/短视频鲁棒性更好；ECAPA 为既有默认。可用 VC_SPEAKER_MODEL 钉住某个源。
@@ -76,10 +96,18 @@ _EMBEDDER_SOURCES = [
     "speechbrain/spkrec-ecapa-voxceleb",
 ]
 
+#: 闲置进化（app/idle_evolve.py）的目标模型：比 ECAPA 更强，允许在闲置期下载。
+STRONG_MODEL = _EMBEDDER_SOURCES[0]
+
 
 def embedder_name() -> str:
     """实际加载的说话人模型短名（quality 上报用，默认 ecapa）。"""
     return _EMBEDDER_NAME
+
+
+def embedder_tag() -> str:
+    """实际加载的 embedder 源全名（声纹缓存键；模型换了缓存自动失效）。"""
+    return _EMBEDDER_SRC
 
 
 def _cuda_available() -> bool:
@@ -90,6 +118,24 @@ def _cuda_available() -> bool:
         return False
 
 
+def _default_device() -> str:
+    """GPU 优先的默认推理设备：cuda → mps（Apple silicon）→ cpu。
+
+    Mac worker（worker_mac.py）在 M 系列上用 MPS 跑声纹前向（实测 60s 音频
+    1.76s，docs/HANDOVER-MAC-WORKER.md §1）；Windows 有 CUDA 恒走 cuda，
+    行为不变。
+    """
+    if _cuda_available():
+        return "cuda:0"
+    try:
+        import torch
+        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:  # noqa: BLE001
+        pass
+    return "cpu"
+
+
 def _model_cached(savedir: str) -> bool:
     return (Path(savedir) / "hyperparams.yaml").exists()
 
@@ -98,40 +144,37 @@ def _model_savedir(src: str) -> str:
     return str(Path(sys.prefix) / "share" / "voicecut" / src.split("/")[-1])
 
 
-def _load_embedder():
-    """Load (and cache) the best available speechbrain speaker embedder.
+def _build_encoder(device: str, sources: list | None = None) -> tuple:
+    """按源解析规则加载一个 EncoderClassifier 实例，返回 (model, src)。
 
-    Model choice is offline-friendly and deterministic:
-
-    * ``VC_SPEAKER_MODEL=<org/repo>`` pins one source explicitly (download
-      allowed, so this is how you opt into the stronger ERES2Net build).
-    * Otherwise only models **already cached** on disk are used, in priority
-      order (ERES2Net > ECAPA), so an offline cold start never wastes ~90s in
-      huggingface retry loops before falling back.
-    * If nothing is cached yet (first run on a networked machine) every source
-      is attempted in order, with an hf-mirror retry per source.
-
-    The loaded model's short name is reported by :func:`embedder_name` so the
-    ``quality`` string stays truthful.  Raises if every source fails.
+    源解析规则（离线友好、确定性）：
+    * 传入显式 ``sources``（闲置进化的强源构建）时**只**按该列表尝试，且
+      **不**冻结进程级源决定——私有实例不动全局状态。
+    * ``VC_SPEAKER_MODEL=<org/repo>`` 显式钉住一个源（允许下载，以此换用
+      更强的 ERES2Net 构建）。
+    * 进程级源决定（:func:`resolve_embedder_tag`）已冻结时直接用它——保证
+      GPU/CPU 两个实例、声纹缓存键永远同一空间。
+    * 否则只用磁盘上已缓存的模型，按优先级（ERES2Net > ECAPA）取用，离线
+      冷启动不会在 huggingface 重试上白等 ~90s。
+    * 全都没缓存（联网机器首次运行）才按优先级逐源尝试下载，每源带
+      hf-mirror 重试。全部失败抛错。
     """
-    global _EMBEDDER, _EMBEDDER_NAME
-    if _EMBEDDER is not None:
-        return _EMBEDDER
-
+    global _frozen_src
     _init_runtime()
     from speechbrain.inference.speaker import EncoderClassifier
     from speechbrain.utils.fetching import LocalStrategy
 
-    device = "cuda:0" if _cuda_available() else "cpu"
-    pin = os.environ.get("VC_SPEAKER_MODEL", "").strip()
-    if pin:
-        # 显式指定：允许下载（失败才回退）
-        sources = [pin]
-    else:
-        # 默认只用「已缓存」的模型，避免离线时在下载重试上白等 ~90s；
-        # 一个都没缓存（首次运行且联网）才按优先级尝试下载。
-        cached = [s for s in _EMBEDDER_SOURCES if _model_cached(_model_savedir(s))]
-        sources = cached or list(_EMBEDDER_SOURCES)
+    freeze = sources is None
+    if sources is None:
+        if _frozen_src:
+            sources = [_frozen_src]
+        else:
+            pin = os.environ.get("VC_SPEAKER_MODEL", "").strip()
+            if pin:
+                sources = [pin]
+            else:
+                cached = [s for s in _EMBEDDER_SOURCES if _model_cached(_model_savedir(s))]
+                sources = cached or list(_EMBEDDER_SOURCES)
     errors: list[tuple[str, Exception]] = []
     for src in sources:
         savedir = _model_savedir(src)
@@ -145,9 +188,10 @@ def _load_embedder():
 
         for attempt in (0, 1):  # 0: 默认源；1: hf-mirror 回退
             try:
-                _EMBEDDER = _attempt()
-                _EMBEDDER_NAME = src.split("/")[-1]
-                return _EMBEDDER
+                model = _attempt()
+                if freeze:
+                    _frozen_src = src  # 进程级源决定就此冻结（resolve 同步以此为准）
+                return model, src
             except Exception as exc:  # noqa: BLE001
                 errors.append((src, exc))
                 os.environ["HF_ENDPOINT"] = os.environ.get("VC_HF_ENDPOINT", "https://hf-mirror.com")
@@ -156,6 +200,123 @@ def _load_embedder():
         "说话人模型加载失败（尝试: %s）: %s"
         % (", ".join(s for s, _ in errors), errors[-1][1])
     )
+
+
+def _load_embedder():
+    """Load (and cache) the best available speechbrain speaker embedder.
+
+    The loaded model's short name is reported by :func:`embedder_name` so the
+    ``quality`` string stays truthful.  Raises if every source fails.
+    源解析规则见 :func:`_build_encoder`。设备：有 CUDA 用 cuda:0，否则 cpu。
+    """
+    global _EMBEDDER, _EMBEDDER_NAME, _EMBEDDER_SRC
+    if _EMBEDDER is not None:
+        return _EMBEDDER
+
+    _EMBEDDER, src = _build_encoder(_default_device())
+    _EMBEDDER_NAME = src.split("/")[-1]
+    _EMBEDDER_SRC = src
+    return _EMBEDDER
+
+
+def _load_embedder_cpu():
+    """CPU 池专用 embedder（与 GPU 同一模型源的独立 CPU 实例）。
+
+    小声纹任务（反馈吸收 / 补扫候选 / 缓存未命中的零星新段）走 CPU 池时用：
+    不占 GPU 队列、不与 GPU 长任务抢 CUDA。首次调用加载并缓存；同进程内
+    torch CPU 线程数限为 VC_TORCH_CPU_THREADS（默认 4），后台推理不抢前台核
+    （set_num_threads 是进程级设置——本项目 demucs/whisper 恒在 GPU，无实际影响）。
+    """
+    global _EMBEDDER_CPU, _EMBEDDER_CPU_SRC
+    if _EMBEDDER_CPU is not None:
+        return _EMBEDDER_CPU
+    import torch
+
+    torch.set_num_threads(max(1, int(os.environ.get("VC_TORCH_CPU_THREADS", "4"))))
+    _EMBEDDER_CPU, _EMBEDDER_CPU_SRC = _build_encoder("cpu")
+    return _EMBEDDER_CPU
+
+
+def resolve_embedder_tag() -> str:
+    """本进程**当前及将来**采用的 embedder 源 tag（写路径构造缓存键前用它）。
+
+    真相层级：GPU 实例已加载 → 用它的源；否则 CPU 实例已加载 → 用它的源；
+    都没加载则按磁盘状态预测下一次加载的选择并**冻结**——:func:`_build_encoder`
+    的默认解析读同一份冻结值，保证「预测 == 将来实际加载」。返回后进程内
+    所有声纹写路径（GPU/CPU/缓存键）同空间，这是跨模型升级正确性的根。
+
+    以前这里只有 embedder_tag()（GPU 加载前恒为 ""）：首启首个吸收任务会把
+    缓存写到 "unknown" 键下成孤儿行，CPU 实例与 GPU 实例还可能各解析各的。
+    """
+    global _frozen_src
+    if _frozen_src:
+        return _frozen_src
+    if _EMBEDDER_SRC:
+        _frozen_src = _EMBEDDER_SRC
+    elif _EMBEDDER_CPU is not None and _EMBEDDER_CPU_SRC:
+        _frozen_src = _EMBEDDER_CPU_SRC
+    else:
+        pin = os.environ.get("VC_SPEAKER_MODEL", "").strip()
+        if pin:
+            _frozen_src = pin
+        else:
+            cached = [s for s in _EMBEDDER_SOURCES if _model_cached(_model_savedir(s))]
+            _frozen_src = (cached or list(_EMBEDDER_SOURCES))[0]
+    return _frozen_src
+
+
+def strong_target() -> str:
+    """闲置进化的目标源：VC_SPEAKER_MODEL 钉住时尊重钉住，否则 STRONG_MODEL。"""
+    return os.environ.get("VC_SPEAKER_MODEL", "").strip() or STRONG_MODEL
+
+
+def build_strong_embedder() -> tuple:
+    """构建（必要时下载）强源 embedder，返回 (model, src) 的**私有实例**。
+
+    刻意不动全局状态：闲置进化运行期间，用户回来触发的吸收/重扫仍走冻结源
+    与旧空间池子，互不污染；全部成功后由 :func:`adopt_embedder` 一次性切换。
+    全局已是目标源时直接复用（同窗口升级多个项目不重复加载）。
+    下载失败/源不可用抛异常，由调用方退避处理。
+    """
+    target = strong_target()
+    if _EMBEDDER_SRC == target and _EMBEDDER is not None:
+        return _EMBEDDER, _EMBEDDER_SRC
+    return _build_encoder(_default_device(), sources=[target])
+
+
+def adopt_embedder(model, src: str) -> None:
+    """把已验证可用的 (model, src) 设为全局（GPU + 冻结源），CPU 实例失效重建。
+
+    只在闲置进化**全部写回成功之后**调用：此后所有声纹路径（吸收/重扫/补扫/
+    缓存键）都切到新空间，与刚写盘的池子 tag 一致。
+    """
+    global _EMBEDDER, _EMBEDDER_NAME, _EMBEDDER_SRC, _EMBEDDER_CPU, _frozen_src
+    _EMBEDDER = model
+    _EMBEDDER_NAME = src.split("/")[-1]
+    _EMBEDDER_SRC = src
+    _frozen_src = src
+    _EMBEDDER_CPU = None  # 下次 CPU 路径按冻结后的新源重建
+
+
+def make_private_embed_fn(model):
+    """为私有 embedder 实例生成可批量、可入声纹缓存的 emb_fn。
+
+    注册进 `_ECAPA_BATCH_IMPLS`（loader 直接返回该私有实例），这样
+    embed_ranges 的批量路径与 rescan 的缓存门控对私有实例照常生效。
+    """
+    def _private_embedding(mono, sr, start, end):
+        import torch
+
+        w = _window_candidate(mono, sr, start, end)
+        if w is None:
+            return None
+        wav_t = torch.from_numpy(np.ascontiguousarray(w, dtype=np.float32)).unsqueeze(0)
+        with torch.no_grad():
+            emb = model.encode_batch(wav_t).squeeze().cpu().numpy()
+        return np.asarray(emb, dtype=np.float64)
+
+    _ECAPA_BATCH_IMPLS[_private_embedding] = lambda: model
+    return _private_embedding
 
 
 # read_mono16k 的结果缓存。同一素材在一次任务里会被解码不止一次——例如补扫空白区
@@ -275,10 +436,38 @@ def _ecapa_embedding(mono, sr, start, end):
     return np.asarray(emb, dtype=np.float64)
 
 
-# 定义时保存一份实现引用。批量路径**只在这个对象**上启用：测试会用 monkeypatch
-# 把模块属性 ``_ecapa_embedding`` 换成轻量替身，此时替身不等于这里保存的引用，
-# 批量自动关闭 —— 既保住既有测试的语义，也不会误去加载真实模型。
+# 定义时保存一份实现引用（历史别名，既有测试以身份判断批量路径）。批量路径
+# 只对 `_ECAPA_BATCH_IMPLS` 注册表里的真实实现启用：测试用 monkeypatch 把模块
+# 属性 `_ecapa_embedding` 换成轻量替身时，替身不在注册表内 → 批量自动关闭，
+# 既保住既有测试的语义，也不会误去加载真实模型。
 _ECAPA_EMBED_IMPL = _ecapa_embedding
+
+
+def _ecapa_embedding_cpu(mono, sr, start, end):
+    """单窗 ECAPA 嵌入（CPU 池专用；与 GPU 同一模型源的独立实例）。
+
+    同一模型跨设备的数值差异 ~1e-3 相对量级，远小于管线判定余量
+    （bind_margin 0.05 / move_margin 0.08）；声纹缓存共用同一模型 tag。
+    """
+    import torch
+
+    w = _window_candidate(mono, sr, start, end)
+    if w is None:
+        return None
+    model = _load_embedder_cpu()
+    wav_t = torch.from_numpy(np.ascontiguousarray(w, dtype=np.float32)).unsqueeze(0)
+    with torch.no_grad():
+        emb = model.encode_batch(wav_t).squeeze().cpu().numpy()
+    return np.asarray(emb, dtype=np.float64)
+
+
+# 批量路径注册表：impl 函数 -> 模型加载器。lambda 保持运行期查找，测试
+# monkeypatch _load_embedder/_load_embedder_cpu 仍能生效。GPU/CPU 两个真实
+# 实现都可批量、可入声纹缓存；MFCC 与测试替身不在表内 → 逐条直算、绝不触库。
+_ECAPA_BATCH_IMPLS = {
+    _ecapa_embedding: lambda: _load_embedder(),
+    _ecapa_embedding_cpu: lambda: _load_embedder_cpu(),
+}
 
 
 def _mfcc_embedding(mono, sr, start, end):
@@ -308,7 +497,7 @@ _EMBED_BATCH = 16    # 一次前向的窗数（实测 B=16/32 最优，再大反
 _EMBED_CHUNK = 256   # 一次准备/持有的窗数上限（限制 1s 窗常驻内存 ≈16MB）
 
 
-def _ecapa_embed_many(windows):
+def _ecapa_embed_many(windows, model):
     """一次前向求多条中段窗的 ECAPA 嵌入（按窗长分组，返回 list[ndarray|None]）。
 
     同一批里等长的窗会 stack 成 (B, T) 一次前向；``_mid_window`` 已把 ≥1s 的窗
@@ -316,7 +505,6 @@ def _ecapa_embed_many(windows):
     """
     import torch
 
-    model = _load_embedder()
     out: list = [None] * len(windows)
     groups: dict[int, list] = {}
     for i, w in enumerate(windows):
@@ -337,17 +525,20 @@ def _ecapa_embed_many(windows):
 def embed_ranges(emb_fn, mono, sr, ranges):
     """对一组 (start, end) 求声纹，返回等长 list（被门限挡掉的位置为 None）。
 
-    只有 ``emb_fn`` 就是本模块 ECAPA 单窗实现（``_ECAPA_EMBED_IMPL``）时才走批量；
-    MFCC 降级路径和测试替身一律逐条调用，语义与历史行为逐位一致。批量整体失败时
-    自动退回逐条，保留"单个窗出问题不连累其余窗"的既有容错。
+    只有 ``emb_fn`` 在 `_ECAPA_BATCH_IMPLS` 注册表内（本模块 GPU/CPU 两个真实
+    ECAPA 实现）时才走批量；MFCC 降级路径和测试替身一律逐条调用，语义与历史
+    行为逐位一致。批量整体失败时自动退回逐条，保留"单个窗出问题不连累其余窗"
+    的既有容错。
 
     批量与逐条的数值差异实测为相对 8e-4 / 余弦 0.9999995（同为 GPU 前向，
     批次内归约顺序不同所致），比管线中的判定余量（bind_margin 0.05、
     move_margin 0.08、聚类阈值 0.60 余弦距离）小三个数量级，不改变任何判定。
     """
     ranges = list(ranges)
-    if emb_fn is not _ECAPA_EMBED_IMPL:
+    loader = _ECAPA_BATCH_IMPLS.get(emb_fn)
+    if loader is None:
         return [emb_fn(mono, sr, a, b) for a, b in ranges]
+    model = loader()
     out: list = [None] * len(ranges)
     try:
         for base in range(0, len(ranges), _EMBED_CHUNK):
@@ -358,7 +549,8 @@ def embed_ranges(emb_fn, mono, sr, ranges):
             if not cand:
                 continue
             for (i, _), e in zip(cand,
-                                 _ecapa_embed_many([w for _, w in cand]), strict=False):
+                                 _ecapa_embed_many([w for _, w in cand], model),
+                                 strict=False):
                 out[i] = e
     except Exception:  # noqa: BLE001  批量路径不可用（显存/OOM/驱动）-> 退回逐条
         return [emb_fn(mono, sr, a, b) for a, b in ranges]
@@ -707,7 +899,8 @@ def _cluster_labels(embeddings, thr=_CLUSTER_THR, min_k=_CLUSTER_MIN_K,
 
 
 def orphan_characters(characters: list, existing_item_ids: set,
-                      referenced_char_ids: set = frozenset()) -> list:
+                      referenced_char_ids: set = frozenset(),
+                      existing_project_ids: frozenset = frozenset()) -> list:
     """Roles whose labels all point to deleted items.
 
     Deleting a media item leaves its per-item speaker labels
@@ -715,13 +908,18 @@ def orphan_characters(characters: list, existing_item_ids: set,
     never match any segment again and keep polluting the pool ("识别后角色
     没有归一、没有片段").  A character is an orphan when
 
-    * it has at least one label and **every** label's item part is gone,
+    * it has at least one label and **every** label's owner is gone,
     * it carries no trained model (no ``exp``),
     * no existing segment still references it via ``characterId``.
 
     Characters with no labels (manually created) or mixed live/dead labels
     are kept.  Returns the list that should be removed.
+
+    老版本/项目级识别写入的是**项目作用域**标签（``<project>:<speaker>``，
+    owner 是 p- 前缀的项目 id 而非素材 id），owner 出现在
+    ``existing_project_ids`` 里即视为存活，不得按"已删素材"清掉。
     """
+    alive_ids = set(existing_item_ids) | set(existing_project_ids)
     out = []
     for c in characters:
         if c.get("exp"):
@@ -731,8 +929,8 @@ def orphan_characters(characters: list, existing_item_ids: set,
         labels = c.get("speakerLabels") or []
         if not labels:
             continue
-        if any(lb.split(":", 1)[0] in existing_item_ids for lb in labels):
-            continue  # 至少还有一个活素材标签（混合标签也算活）
+        if any(lb.split(":", 1)[0] in alive_ids for lb in labels):
+            continue  # 至少还有一个活素材/活项目标签（混合标签也算活）
         out.append(c)
     return out
 
@@ -951,15 +1149,35 @@ def generate_speakers_project(sources, *, progress_cb=None):
     Returns {"quality", "n_speakers", "label_embeddings": {label: centroid},
              "items": [{speaker_segments, sub_labels, total, labeled, mixed}]}
     where ``items`` is parallel to ``sources``.
+
+    远程路由：embedder 空间一致（本机 resolve_embedder_tag == Mac worker 的
+    tag）且 Mac 空闲时整单交 Mac 跑（docs/HANDOVER-MAC-WORKER.md §4.4）；
+    任何远程失败静默回落本地全量重跑，调用方无感。本地实现在
+    :func:`_generate_speakers_local`。
     """
+    from app import remote as remote_mod
+
+    res = remote_mod.try_speakers(sources, progress_cb)
+    if res is not None:
+        return res
+    return _generate_speakers_local(sources, progress_cb=progress_cb)
+
+
+def _generate_speakers_local(sources, *, progress_cb=None):
     _init_runtime()
     total_all = sum(len(s["subs"]) for s in sources)
 
     def _collect_all(emb_fn):
         out = []
         base = 0
-        for src in sources:
+        pending = None   # 下一素材的预解码 future：与当前素材的 GPU 前向重叠
+        for i, src in enumerate(sources):
+            if pending is not None:
+                pending.result()   # 预解码落地（已进缓存）
+                pending = None
             mono, sr = read_mono16k(src["wav_path"])
+            if i + 1 < len(sources):
+                pending = _pf_pool().submit(read_mono16k, sources[i + 1]["wav_path"])
             acc, sub_embs = _collect_source(emb_fn, mono, sr, src["subs"], base,
                                             total_all, progress_cb)
             out.append((acc, sub_embs))
@@ -1356,6 +1574,33 @@ def _pick_embed_fn():
         return _mfcc_embedding
 
 
+def emb_with_cache(emb_store, item_id, wav_sig, t0, t1, emb_fn, compute):
+    """单区间声纹：先查缓存（仅真实 ECAPA 路径），未命中才调 ``compute`` 并写回。
+
+    ``compute()`` 负责真正的前向（含按需解码）——命中缓存时完全不调用，
+    连整素材解码都省掉。emb_store 为 None、wav 指纹取不到、或 emb_fn 不是本模块
+    ECAPA 实现（测试替身 / MFCC 降级）时退化为直接计算，绝不读写缓存：
+    替身向量入库会污染真实声纹缓存。
+    """
+    key = (float(t0), float(t1))
+    cacheable = (emb_store is not None and emb_fn in _ECAPA_BATCH_IMPLS
+                 and wav_sig is not None)
+    if cacheable:
+        try:
+            hit = emb_store.load(item_id, wav_sig, [key])
+        except Exception:  # noqa: BLE001  缓存读失败 ≡ 未命中
+            hit = {}
+        if key in hit:
+            return hit[key]
+    emb = compute()
+    if cacheable and emb is not None:
+        try:
+            emb_store.save(item_id, wav_sig, [(key, emb)])
+        except Exception:  # noqa: BLE001  缓存写失败不影响结果
+            pass
+    return emb
+
+
 def absorb_character_sample(characters: list, character_id: str, emb) -> list:
     """把人工修正片段的声纹作为样本并入角色质心（运行平均，与识别并入一致）。
 
@@ -1379,7 +1624,8 @@ def absorb_character_sample(characters: list, character_id: str, emb) -> list:
 
 def rescan_assignments(sources: list, characters: list, *, progress_cb=None,
                        cancelled_cb=None, bind_thr: float = 0.80,
-                       bind_margin: float = 0.05, move_margin: float = 0.08):
+                       bind_margin: float = 0.05, move_margin: float = 0.08,
+                       emb_store=None, emb_fn=None):
     """人工修正后的静默重匹配：把强化过的角色质心应用到项目内其他片段。
 
     sources: [{"item_id", "wav_path", "segments": [seg, ...]}]（项目内全部素材）
@@ -1388,11 +1634,15 @@ def rescan_assignments(sources: list, characters: list, *, progress_cb=None,
     - 已分配段：仅当另一角色以 >= bind_thr 相似且比当前角色质心高出
       >= move_margin 时才改绑（防止单样本并入造成归属来回震荡）。
 
+    emb_store: 可选的段级声纹缓存（app.emb_cache.EmbStore）。同素材同区间的
+    嵌入恒定，命中即免 GPU 前向，重匹配只剩质心比对；仅真实 ECAPA 路径启用。
+    不传则行为与历史逐位一致（全量计算，纯函数，不触库）。
+
     返回 (changes, stats)：
       changes = {(item_id, seg_id): character_id}（仅发生变更的段）
       stats   = {"scanned", "bound", "moved", "skipped"}
     """
-    emb_fn = _pick_embed_fn()
+    emb_fn = emb_fn or _pick_embed_fn()
     cents: list = []
     for c in characters:
         e = embedding_from_b64(c.get("embedding"))
@@ -1402,23 +1652,52 @@ def rescan_assignments(sources: list, characters: list, *, progress_cb=None,
     stats = {"scanned": 0, "bound": 0, "moved": 0, "skipped": 0}
     total = sum(len(s.get("segments") or []) for s in sources) or 1
     done = 0
-    for src in sources:
+    pending_decode = None   # 下一素材的预解码 future：与当前素材的 GPU 批量前向重叠
+    for idx, src in enumerate(sources):
         segs = src.get("segments") or []
         done += len(segs)
         if not src.get("wav_path") or not Path(src["wav_path"]).exists():
             continue
+        if pending_decode is not None:
+            pending_decode.result()   # 预解码落地（已进缓存）
+            pending_decode = None
         mono, sr = read_mono16k(src["wav_path"])
+        if idx + 1 < len(sources):
+            nxt_path = sources[idx + 1].get("wav_path")
+            if nxt_path:
+                pending_decode = _pf_pool().submit(read_mono16k, nxt_path)
         # 本素材所有待判段一次性批量求声纹：逐段单独前向时，固定开销（提交+同步+
         # 搬运）远大于计算量，批量把 N 次开销压成 1 次（实测 20x 量级）。
         todo = [i for i, seg in enumerate(segs)
                 if seg.get("id") and not seg.get("locked") and not seg.get("mixed")]
+        pairs = [(i, (float(segs[i].get("start", 0)), float(segs[i].get("end", 0))))
+                 for i in todo]
+        use_cache = emb_store is not None and emb_fn in _ECAPA_BATCH_IMPLS
+        wav_sig = emb_store.sig(src["wav_path"]) if use_cache else None
+        cached: dict = {}
+        if use_cache and wav_sig and pairs:
+            try:
+                cached = emb_store.load(src["item_id"], wav_sig, [rng for _, rng in pairs])
+            except Exception:  # noqa: BLE001  缓存读失败 ≡ 未命中，重算兜底
+                cached = {}
+        # missing 携带 (段下标, 区间) 对——段下标是 segs 的下标，别与 todo 位置混淆
+        missing = [(i, rng) for i, rng in pairs if rng not in cached]
         try:
-            embs = embed_ranges(emb_fn, mono, sr,
-                                [(float(segs[i].get("start", 0)),
-                                  float(segs[i].get("end", 0))) for i in todo])
+            embs = embed_ranges(emb_fn, mono, sr, [rng for _, rng in missing])
         except Exception:  # noqa: BLE001  与历史一致：模型不可用则整批视作无嵌入
-            embs = [None] * len(todo)
-        emb_by_idx = dict(zip(todo, embs, strict=False))
+            embs = [None] * len(missing)
+        if use_cache and wav_sig:
+            try:
+                emb_store.save(src["item_id"], wav_sig,
+                               [(rng, e) for (_, rng), e in zip(missing, embs, strict=False)
+                                if e is not None])
+            except Exception:  # noqa: BLE001  缓存写失败不影响本轮结果
+                pass
+        emb_by_idx: dict = {i: e for (i, _), e in zip(missing, embs, strict=False)
+                            if e is not None}
+        for i, rng in pairs:
+            if rng in cached:
+                emb_by_idx[i] = cached[rng]
         for si, seg in enumerate(segs):
             if progress_cb:
                 progress_cb(min(1.0, done / total))

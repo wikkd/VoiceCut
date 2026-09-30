@@ -4,7 +4,8 @@ import Regions from "/static/vendor/plugins/regions.esm.js";
 import Minimap from "/static/vendor/plugins/minimap.esm.js";
 
 import { $, $$, esc, shortName, fmtT, fmtSel, fmtDur, api, clampN, evtEl, closestEl, LS_PROJECT, ico,
-         SEG_MIN, SEG_MAX, SEEK_STEP, SEEK_FAST, NUDGE_STEP, VOL_STEP, CHAR_PALETTE } from "/static/js/util.js";
+         SEG_MIN, SEG_MAX, SEEK_STEP, SEEK_FAST, NUDGE_STEP, VOL_STEP, CHAR_PALETTE,
+         loadLastItemId, rememberLastItem } from "/static/js/util.js";
 import { state, toast, layout, applyLayout, saveLayout, resetLayout,
          togglePanel, swapPanels, initWorkspace, PANELS } from "/static/js/state.js";
 import { createTraining } from "/static/js/modules/training.js";
@@ -16,6 +17,7 @@ import { createPool } from "/static/js/modules/pool.js";
 import { createTasks } from "/static/js/modules/tasks.js";
 import { createStore } from "/static/js/modules/store.js";
 import { createProjects } from "/static/js/modules/projects.js";
+import { createTerminal } from "/static/js/modules/terminal.js";
 
 // VoiceCut 前端 — wavesurfer v7 (UMD) + Flask REST
 (() => {
@@ -46,7 +48,7 @@ import { createProjects } from "/static/js/modules/projects.js";
       let pid = null;
       try { pid = localStorage.getItem(LS_PROJECT); } catch (e) {}
       const proj = projList.find(p => p.id === pid) || projList[0] || null;
-      if (proj) await projects.selectProject(proj);
+      if (proj) await projects.selectProject(proj, true);   // 打卡：自动回到上次工作区
       setBoot("green", "后端 OK · ffmpeg: " + cfg.ffmpeg.split(/[\\/]/).pop());
       document.body.dataset.vc = "ok";
     } catch (e) { return fail("后端连接失败: " + e.message); }
@@ -595,20 +597,22 @@ import { createProjects } from "/static/js/modules/projects.js";
   let projects = null;   // 素材库/项目模块实例（启动区由 createProjects 创建）
   let tasks = null;      // 任务跟踪模块实例（启动区由 createTasks 创建）
   let pool = null;       // 角色池模块实例（启动区由 createPool 创建）
+  let terminal = null;   // 终端页模块实例（启动区由 createTerminal 创建）
   const PAGE_KEY = "vc.page.v1";
   let currentPage = "edit";
-  try { const saved = localStorage.getItem(PAGE_KEY); if (["edit", "media", "train"].includes(saved)) currentPage = saved; } catch (e) {}
+  try { const saved = localStorage.getItem(PAGE_KEY); if (["edit", "media", "train", "term"].includes(saved)) currentPage = saved; } catch (e) {}
 
   function setPage(name) {
     currentPage = name;
     document.body.dataset.page = name;   // 供 CSS 做页面上下文显隐（工具栏/菜单项）
     try { localStorage.setItem(PAGE_KEY, name); } catch (e) {}
-    $$("#page-edit, #page-media, #page-train").forEach(pp => pp.classList.add("hidden"));
+    $$("#page-edit, #page-media, #page-train, #page-term").forEach(pp => pp.classList.add("hidden"));
     const el = document.getElementById("page-" + name);
     if (el) el.classList.remove("hidden");
     $$("#pagebar .page-btn").forEach(b => b.classList.toggle("active", b.dataset.page === name));
     if (name === "media") { projects.renderMediaList(); projects.renderProjectSelect(); }
     if (name === "train" && training) training.loadTraining(true);
+    if (name === "term" && terminal) terminal.focusInput();
   }
   function setupPagebar() {
     $$("#pagebar .page-btn").forEach(b => b.addEventListener("click", () => setPage(b.dataset.page)));
@@ -624,7 +628,7 @@ import { createProjects } from "/static/js/modules/projects.js";
     segsFor: (id) => segments.segsFor(id),
     renderSegments: () => segments.renderSegments(),
     renderPool: () => pool.renderPool() });
-  projects = createProjects({ $, esc, ico, fmtDur, toast, api, state, LS_PROJECT,
+  projects = createProjects({ $, esc, ico, fmtDur, toast, api, state, LS_PROJECT, loadLastItemId,
     loadProject: store.loadProject, fillItemStates: store.fillItemStates, saveProjectNow: store.saveProjectNow,
     savePoolNow: store.savePoolNow, setPage,
     selectItem: (item) => waveform.selectItem(item),
@@ -636,12 +640,15 @@ import { createProjects } from "/static/js/modules/projects.js";
     renderSegments: () => segments.renderSegments(), renderSubs: () => subtitles.renderSubs(),
     attachActiveTasks: () => tasks.attachActiveTasks() });
   tasks = createTasks({ $, api, esc, ico, toast, state, pushUndo: store.pushUndo,
+    savePoolNow: store.savePoolNow,
     renderMediaList: projects.renderMediaList, refreshItems: projects.refreshItems,
     loadAllItemData: projects.loadAllItemData,
     renderPool: () => pool.renderPool(), renderSegments: () => segments.renderSegments(),
     renderSubs: () => subtitles.renderSubs(),
     // 后台自动识别完成后自动补扫空白区（pool 晚于 tasks 创建 → 闭包注入）
     afterAnalyze: () => pool.scanGaps({ auto: true }),
+    // 服务重启 404 时解除声纹反馈链冻结（pool 晚于 tasks 创建 → 闭包注入）
+    resetFeedbackChain: () => pool && pool.resetFeedbackChain(),
     selectItem: (item) => waveform.selectItem(item) });
   segments = createSegments({ $, esc, ico, shortName, fmtT, fmtDur, fmtSel, SEG_MIN, SEG_MAX,
     state, toast, api, trackTask: tasks.trackTask,
@@ -669,12 +676,15 @@ import { createProjects } from "/static/js/modules/projects.js";
     renderSegments: segments.renderSegments, segsFor: segments.segsFor, charById: store.charById, scheduleSaveProject: store.scheduleSaveProject,
     fmtSel, fmtT });
   waveform = createWaveform({ $, api, ico, fmtT, fmtDur, fmtSel, clampN, SEEK_STEP, toast, state,
-    WaveSurfer, Timeline, Regions, Minimap,
+    WaveSurfer, Timeline, Regions, Minimap, rememberLastItem,
     renderMediaList: projects.renderMediaList, loadProject: store.loadProject,
     saveProjectNow: store.saveProjectNow, savePoolNow: store.savePoolNow,
     renderSegments: segments.renderSegments,
     auditionFocus: segments.auditionFocus,
     subtitles });
+  terminal = createTerminal({ $, api });
+  const termClear = $("#btn-term-clear");
+  if (termClear) termClear.addEventListener("click", () => terminal.clearTerm());
   setupMenus();
   setupShortcuts();
   setupDrop();
@@ -698,7 +708,10 @@ import { createProjects } from "/static/js/modules/projects.js";
     try {
       if (!state.currentProject) return;
       const j = await api(`/api/projects/${state.currentProject.id}`);
-      if (Array.isArray(j.characters)) state.characters = j.characters;
+      // 聚焦刷新与改名防抖(400ms)赛跑:服务端还是旧池,直接覆盖会把内存里
+      // 未落盘的名字/配色冲掉——prompt()/confirm() 关闭本身就触发 focus,
+      // 所以「改名后 1 秒回退」必现。合并式刷新:名字/颜色以本地为准。
+      if (Array.isArray(j.characters)) state.characters = tasks.mergeLocalUserFields(j.characters);
       state.items = j.items || [];
       projects.renderMediaList();
       await projects.loadAllItemData();
@@ -715,9 +728,35 @@ import { createProjects } from "/static/js/modules/projects.js";
     const elCpu = document.getElementById("perf-cpu");
     const elMem = document.getElementById("perf-mem");
     const elGpu = document.getElementById("perf-gpu");
+    const elMac = document.getElementById("perf-mac");
     const chip = document.getElementById("perf-chip");
     if (!elCpu) return;
     const gb = (b) => (b / 1073741824).toFixed(1);
+    function renderRemote(r) {
+      if (!elMac) return;
+      if (!r || r.error) { elMac.textContent = "N/A"; elMac.className = "off"; return; }
+      if (!r.enabled) { elMac.textContent = "关"; elMac.className = "off"; return; }
+      if (!r.online) { elMac.textContent = "离线"; elMac.className = "lv-bad"; return; }
+      // 在线但两侧 embedder 空间不一致 → 声纹不路由（separate 分流仍可用）
+      if (r.embedder_tag !== r.local_embedder_tag) { elMac.textContent = "声纹除外"; elMac.className = "lv-warn"; return; }
+      elMac.textContent = "在线"; elMac.className = "";
+    }
+    function remoteTitle(r) {
+      if (!r) return "";
+      if (r.error) return "\nMac worker：状态获取失败";
+      if (!r.enabled) return "\nMac worker：未启用（VC_REMOTE=0）";
+      if (!r.online) return `\nMac worker ${r.url}：离线（健康探测失败，负缓存中）`;
+      const lanes = r.lanes || {};
+      const fmt = (k) => { const l = lanes[k] || {}; return `busy ${l.busy ?? 0} + pending ${l.pending ?? 0} / max ${l.max ?? 1}`; };
+      const match = r.embedder_tag === r.local_embedder_tag;
+      const gsv = r.gptsovits || {};
+      const gsvOk = gsv.tag && gsv.tag === gsv.local_tag
+        && ["hubert", "s2g"].every(k => (gsv.models || {})[k]);
+      return `\nMac worker ${r.url}：在线` +
+        `\n  声纹路由：${match ? "可路由（embedder 空间 " + (r.embedder_tag || "未知") + "）" : "不可路由（本机 " + (r.local_embedder_tag || "未知") + " ≠ Mac " + (r.embedder_tag || "未知") + "）"}` +
+        `\n  separate 道：${fmt("separate")}｜speakers 道：${fmt("speakers")}｜预处理道：${fmt("preprocess")}` +
+        (r.gptsovits ? `\n  GPT-SoVITS 预处理分流：${gsvOk ? "可用（脚本指纹一致）" : "不可用（脚本指纹/模型不齐，走本地）"}` : "");
+    }
     async function tick() {
       if (document.hidden) return;
       try {
@@ -726,11 +765,13 @@ import { createProjects } from "/static/js/modules/projects.js";
         set(elCpu, j.cpu); set(elMem, j.mem);
         if (j.gpu) set(elGpu, j.gpu.util);
         else { elGpu.textContent = "N/A"; elGpu.className = "off"; }
+        renderRemote(j.remote);
         if (chip) chip.title =
           `CPU ${Math.round(j.cpu)}%（${j.cpu_cores} 核）\n` +
           `内存 ${Math.round(j.mem)}%（${gb(j.mem_used)} / ${gb(j.mem_total)} GB）\n` +
           (j.gpu ? `GPU ${j.gpu.name}：负载 ${Math.round(j.gpu.util)}%，显存 ${gb(j.gpu.vram_used)} / ${gb(j.gpu.vram_total)} GB`
-                 : "GPU：未检测到 NVIDIA 显卡");
+                 : "GPU：未检测到 NVIDIA 显卡") +
+          remoteTitle(j.remote);
       } catch (e) { /* 后端未就绪，下轮重试 */ }
     }
     tick();
@@ -781,5 +822,8 @@ import { createProjects } from "/static/js/modules/projects.js";
     toggleAutoTraining: pool.toggleAutoTraining,
     setPage, loadTraining: training.loadTraining, startTrain: training.startTrain,
     doInfer: training.doInfer, train: training.train,
+    terminal,
+    sendCharacterFeedback: pool.sendCharacterFeedback,
+    feedbackDebounceMs: 10000,   // 声纹反馈静默更新的防抖延迟（ms），测试/调试可改
     workspace: { layout, applyLayout, saveLayout, resetLayout, togglePanel, swapPanels, PANELS } };
 })();

@@ -164,3 +164,27 @@ def test_export_dataset_parallel_per_speaker(sample_wav: Path, tmp_path: Path) -
     for sp in ("s0", "s1"):
         assert _suffixes(tmp_path / "p1" / sp / "list.txt") == _suffixes(tmp_path / "p4" / sp / "list.txt")
 
+
+
+def test_export_rejects_invalid_clips(sample_wav: Path, tmp_path: Path,
+                                      monkeypatch) -> None:
+    """校验不通过（过长/削波/静音占比过高）→ 不写入训练集、进 skipped。
+
+    此前校验只记录不拦截，坏片段会直接进 list.txt 参与训练。"""
+    from app import dataset as ds_mod
+
+    real = ds_mod.validate_dataset_clip
+    monkeypatch.setattr(
+        ds_mod, "validate_dataset_clip",
+        lambda path, **kw: {**real(path, **kw), "ok": False,
+                            "issues": ["削波（测试注入）"]})
+    segs = [
+        DatasetSegment(start=0.2, end=1.5, text="hello", language="JP", speaker="s1"),
+        DatasetSegment(start=1.6, end=2.6, text="world", language="JP", speaker="s1"),
+    ]
+    out = export_dataset(sample_wav, segs, tmp_path / "ds")
+    assert out["count"] == 0
+    assert not list((tmp_path / "ds").glob("*.wav"))       # 坏文件不落盘
+    assert not (tmp_path / "ds" / "list.txt").read_text(encoding="utf-8").strip()
+    assert len(out["skipped"]) == 2
+    assert all("削波" in s["reason"] for s in out["skipped"])

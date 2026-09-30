@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoiceCut 双机监视</title>
+<style>
+:root{
+  --bg:#0d1117; --card:#161b22; --card2:#1b2129; --bd:#262d38;
+  --tx:#c9d1d9; --dim:#7d8590; --ok:#3fb950; --warn:#d29922; --err:#f85149;
+  --win:#58a6ff; --mac:#3fb950;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--tx);
+  font:14px/1.5 system-ui,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  overflow:hidden}
+body>header{display:flex;align-items:center;gap:14px;height:46px;padding:0 14px;
+  background:var(--card);border-bottom:1px solid var(--bd)}
+.brand{font-weight:700;font-size:16px}
+.brand span{color:var(--dim);font-weight:400;margin-left:6px;font-size:13px}
+.chip{padding:2px 10px;border-radius:12px;background:var(--card2);
+  border:1px solid var(--bd);font-size:12px;color:var(--dim)}
+.chip b{margin-left:4px;font-weight:600}
+.chip.on b{color:var(--ok)} .chip.off b{color:var(--err)} .chip.stale b{color:var(--warn)}
+.clock{margin-left:auto;font-size:18px;font-variant-numeric:tabular-nums;color:var(--tx)}
+.btns{display:flex;gap:8px}
+button{background:var(--card2);border:1px solid var(--bd);color:var(--tx);
+  border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}
+button:hover{border-color:var(--dim)}
+button.on{color:var(--ok);border-color:var(--ok)}
+main{height:calc(100vh - 46px);display:grid;
+  grid-template-rows:minmax(0,11fr) minmax(0,9fr);gap:10px;padding:10px}
+.row-top{display:grid;grid-template-columns:1.15fr 1fr .9fr;gap:10px;min-height:0}
+.row-logs{display:grid;grid-template-columns:1.2fr 1fr;gap:10px;min-height:0}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;
+  padding:12px 14px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.card h2{margin:0 0 10px;font-size:15px;font-weight:600}
+.card h2 small{color:var(--dim);font-weight:400;margin-left:8px;font-size:12px}
+.card h3{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--dim)}
+.card h3 .sub2{font-weight:400;font-size:11px;margin-left:8px}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.metric{background:var(--card2);border:1px solid var(--bd);border-radius:8px;
+  padding:8px 10px;min-width:0}
+.metric label{font-size:11px;color:var(--dim);display:block}
+.big{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.25;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.big small{font-size:12px;font-weight:400;color:var(--dim)}
+.metric canvas{display:block;width:100%;height:26px;margin-top:4px}
+.bar{height:7px;background:#0a0d12;border-radius:4px;margin-top:8px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:4px;background:var(--acc,#58a6ff);
+  transition:width .6s}
+.bar i.hot{background:var(--err)} .bar i.warm{background:var(--warn)}
+.sub{font-size:11px;color:var(--dim);margin-top:3px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.routeline{margin-top:10px;font-size:12px;color:var(--dim);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.routeline b{font-weight:600} .ok{color:var(--ok)} .e{color:var(--err)} .w{color:var(--warn)}
+.lanes{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap}
+.lane{background:var(--card2);border:1px solid var(--bd);border-radius:6px;
+  padding:3px 9px;font-size:12px;color:var(--dim)}
+.lane b{color:var(--tx);margin-left:4px;font-variant-numeric:tabular-nums}
+.lane.full{border-color:var(--warn)} .lane.full b{color:var(--warn)}
+.lane i{font-style:normal;color:var(--warn);margin-left:4px;font-size:11px}
+.jobs{margin-top:10px;flex:1;overflow-y:auto;font-size:12px;min-height:0}
+.jobs .j{display:flex;gap:8px;padding:3px 0;border-bottom:1px dashed #21262d;
+  align-items:center}
+.jobs .j .k{width:64px;color:var(--tx)}
+.jobs .j .s{width:56px}
+.jobs .j .p{flex:1;color:var(--dim);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.jobs .j .d{width:70px;text-align:right;color:var(--dim);font-variant-numeric:tabular-nums}
+#card-tasks .list{flex:1;overflow-y:auto;min-height:0}
+.task{background:var(--card2);border:1px solid var(--bd);border-radius:8px;
+  padding:7px 10px;margin-bottom:8px}
+.t-head{display:flex;gap:8px;align-items:baseline;font-size:12px}
+.t-kind{font-weight:600;color:var(--win)}
+.t-st{font-size:11px;padding:0 6px;border-radius:8px;background:#0a0d12}
+.t-st.running{color:#58a6ff} .t-st.pending{color:var(--dim)}
+.t-st.done{color:var(--ok)} .t-st.error{color:var(--err)}
+.t-st.cancelled,.t-st.interrupted{color:var(--dim)}
+.t-msg{flex:1;color:var(--dim);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.task .bar{margin-top:6px}
+.errs{font-size:11px;margin-top:6px;color:var(--err)}
+.errs div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dim{color:var(--dim)}
+.logcard{min-height:0}
+.logcard pre{flex:1;margin:0;overflow-y:auto;background:#0a0d12;border-radius:8px;
+  padding:8px 10px;font:11.5px/1.5 Consolas,"SF Mono",Menlo,monospace;
+  color:#9aa4b2;white-space:pre-wrap;word-break:break-all;min-height:0}
+.logcard pre .w{color:var(--warn)} .logcard pre .e{color:var(--err)}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">VoiceCut<span>双机监视</span></div>
+  <span class="chip off" id="chip-win">Windows<b>–</b></span>
+  <span class="chip off" id="chip-mac">Mac<b>–</b></span>
+  <div class="clock" id="clock">--:--:--</div>
+  <div class="btns">
+    <button id="btn-wake">保持亮屏</button>
+    <button id="btn-fs">全屏</button>
+  </div>
+</header>
+<main>
+  <div class="row-top">
+
+    <div class="card" id="card-win">
+      <h2>Windows 主机<small id="win-host"></small></h2>
+      <div class="metrics">
+        <div class="metric"><label>CPU</label><div class="big" id="win-cpu">–</div>
+          <canvas id="sp-win-cpu"></canvas></div>
+        <div class="metric"><label>GPU</label><div class="big" id="win-gpu">–</div>
+          <canvas id="sp-win-gpu"></canvas></div>
+        <div class="metric"><label>内存</label><div class="big" id="win-mem">–</div>
+          <div class="bar"><i id="bar-win-mem"></i></div><div class="sub" id="win-mem-sub"></div></div>
+        <div class="metric"><label>显存</label><div class="big" id="win-vram">–</div>
+          <div class="bar"><i id="bar-win-vram"></i></div><div class="sub" id="win-vram-sub"></div></div>
+      </div>
+      <div class="routeline" id="win-route"><span class="dim">路由 –</span></div>
+      <div class="routeline" id="win-proxy"><span class="dim">代理 –</span></div>
+      <div class="errs" id="win-errs"></div>
+    </div>
+
+    <div class="card" id="card-mac">
+      <h2>Mac Worker<small id="mac-dev"></small></h2>
+      <div class="metrics">
+        <div class="metric"><label>CPU</label><div class="big" id="mac-cpu">–</div>
+          <canvas id="sp-mac-cpu"></canvas></div>
+        <div class="metric"><label>内存</label><div class="big" id="mac-mem">–</div>
+          <div class="bar"><i id="bar-mac-mem"></i></div><div class="sub" id="mac-mem-sub"></div></div>
+        <div class="metric"><label>负载</label><div class="big" id="mac-load">–</div>
+          <div class="sub" id="mac-load-sub"></div></div>
+        <div class="metric"><label>运行</label><div class="big" id="mac-up">–</div>
+          <div class="sub" id="mac-up-sub"></div></div>
+      </div>
+      <div class="lanes" id="mac-lanes"></div>
+      <div class="jobs" id="mac-jobs"></div>
+    </div>
+
+    <div class="card" id="card-tasks">
+      <h3>任务 · Windows</h3>
+      <div class="list" id="win-tasks"><div class="dim">–</div></div>
+    </div>
+  </div>
+
+  <div class="row-logs">
+    <div class="card logcard">
+      <h3>Windows · voicecut.log<span class="sub2" id="win-log-meta"></span></h3>
+      <pre id="log-win"></pre>
+    </div>
+    <div class="card logcard">
+      <h3>Mac · worker.log / 事件<span class="sub2" id="mac-log-meta"></span></h3>
+      <pre id="log-mac"></pre>
+    </div>
+  </div>
+</main>
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s)
+  .replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fGB = b => b == null ? null : b / 1073741824;
+const fNum = (v, d = 0) => v == null ? '–' : v.toFixed(d);
+const fDur = s => {
+  if (s == null) return '–';
+  s = Math.max(0, Math.round(s));
+  const h = s / 3600 | 0, m = (s % 3600) / 60 | 0;
+  return h ? h + 'h' + m + 'm' : m ? m + 'm' + (s % 60) + 's' : s + 's';
+};
+const NOW = () => Date.now() / 1000;
+
+/* ── 状态 ─────────────────────────────────────────────── */
+const MAXPTS = 150;
+const hist = {win_cpu: [], win_gpu: [], win_vram: [], mac_cpu: [], mac_mem: []};
+let lastData = null;
+
+function pushHist(key, v) {
+  const a = hist[key];
+  a.push(v == null ? null : v);
+  if (a.length > MAXPTS) a.shift();
+}
+
+/* ── 迷你曲线 ─────────────────────────────────────────── */
+function spark(id, data, color, max) {
+  const cv = document.getElementById(id);
+  if (!cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 60, h = cv.clientHeight || 26;
+  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  let firstX = null, lastX = null, started = false, n = 0;
+  g.beginPath();
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (v == null) { started = false; continue; }
+    n++;
+    const x = i / Math.max(1, data.length - 1) * w;
+    const y = h - Math.max(0, Math.min(1, v / (max || 100))) * (h - 2) - 1;
+    if (!started) { g.moveTo(x, y); started = true; if (firstX == null) firstX = x; }
+    else g.lineTo(x, y);
+    lastX = x;
+  }
+  if (n >= 2) {
+    g.strokeStyle = color; g.lineWidth = 1.4; g.stroke();
+    g.lineTo(lastX, h); g.lineTo(firstX, h); g.closePath();
+    g.fillStyle = color + '22'; g.fill();
+  }
+}
+
+/* ── 徽章 ─────────────────────────────────────────────── */
+function setChip(id, label, txt, state) {
+  const el = document.getElementById(id);
+  el.className = 'chip ' + state;
+  el.innerHTML = esc(label) + '<b>' + esc(txt) + '</b>';
+}
+
+/* ── 渲染 ─────────────────────────────────────────────── */
+function setBar(barId, frac) {
+  const el = document.getElementById(barId);
+  const p = Math.max(0, Math.min(1, frac || 0));
+  el.style.width = (p * 100).toFixed(1) + '%';
+  el.className = p >= 0.9 ? 'hot' : p >= 0.7 ? 'warm' : '';
+}
+
+function renderWin(d) {
+  const w = d.win;
+  const fresh = w && w.age < 25;
+  setChip('chip-win', 'Windows', fresh ? '在线 ' + (w.host || '') : '离线',
+          fresh ? 'on' : 'off');
+  if (!w) return;
+  const sp = w.sysperf || {};
+  $('#win-host').textContent = w.host || '';
+  $('#win-cpu').innerHTML = fNum(sp.cpu) + '<small> %</small>';
+  pushHist('win_cpu', fresh ? sp.cpu : null);
+  spark('sp-win-cpu', hist.win_cpu, '#58a6ff');
+  const gpu = sp.gpu;
+  $('#win-gpu').innerHTML = gpu ? fNum(gpu.util) + '<small> %</small>'
+    : '<span class="dim">无 N 卡</span>';
+  if (fresh) pushHist('win_gpu', gpu ? gpu.util : null);
+  spark('sp-win-gpu', hist.win_gpu, '#bc8cff');
+  if (sp.mem_total) {
+    const u = fGB(sp.mem_used), t = fGB(sp.mem_total);
+    $('#win-mem').innerHTML = fNum(sp.mem) + '<small> %</small>';
+    $('#win-mem-sub').textContent = u.toFixed(1) + ' / ' + t.toFixed(1) + ' GB';
+    setBar('bar-win-mem', (sp.mem || 0) / 100);
+  }
+  if (gpu && gpu.vram_total) {
+    const u = fGB(gpu.vram_used), t = fGB(gpu.vram_total);
+    $('#win-vram').innerHTML = fNum(u / t * 100) + '<small> %</small>';
+    $('#win-vram-sub').textContent = (gpu.name || '').replace(/ NVIDIA| GeForce/g, '') +
+      ' ' + u.toFixed(1) + ' / ' + t.toFixed(1) + ' GB';
+    setBar('bar-win-vram', u / t);
+  }
+  renderRoute(sp.remote);
+  renderProxy(w.proxy);
+  renderErrs(w.errors);
+}
+
+function renderProxy(p) {
+  const el = $('#win-proxy');
+  if (!p || !p.alive) {
+    el.innerHTML = 'SOCKS5 代理：<b class="e">✗ 未运行</b>' +
+      ' <span class="dim">（Mac 出网/微信不可用）</span>';
+    return;
+  }
+  el.innerHTML = 'SOCKS5 代理：<b class="ok">✓ 运行中</b>' +
+    (typeof p.recent_ok === 'number'
+      ? '　<span class="dim">近期 ' + p.recent_ok + ' 连接</span>' : '');
+}
+
+function renderRoute(r) {
+  const el = $('#win-route');
+  if (!r || !r.enabled) {
+    el.innerHTML = '<span class="dim">分流：关闭（VC_REMOTE=0）</span>';
+    return;
+  }
+  if (!r.online) {
+    el.innerHTML = '分流：Mac <span class="e">离线</span> <span class="dim">(任务全部本机)</span>';
+    return;
+  }
+  const emb = r.embedder_tag && r.embedder_tag === r.local_embedder_tag;
+  const g = r.gptsovits || {};
+  const gsv = g.tag && g.tag === g.local_tag;
+  const names = {separate: '分离', speakers: '声纹', preprocess: '预处理'};
+  const lanes = Object.entries(r.lanes || {})
+    .map(([k, v]) => names[k] + ' ' + (v.busy + v.pending) + '/' + v.max).join(' · ');
+  el.innerHTML = '分流：Mac <b class="ok">在线</b> · 声纹指纹 ' +
+    (emb ? '<b class="ok">✓</b>' : '<b class="e">✗</b>') +
+    ' · 预处理指纹 ' + (gsv ? '<b class="ok">✓</b>' : '<b class="e">✗</b>') +
+    '　<span class="dim">' + esc(lanes) + '</span>';
+}
+
+function renderErrs(errs) {
+  const el = $('#win-errs');
+  const list = (errs || []).slice(-3).reverse();
+  el.innerHTML = list.map(e => {
+    const t = new Date((e.ts || 0) * 1000).toTimeString().slice(0, 8);
+    return '<div>⚠ ' + esc(t) + ' ' + esc((e.level || '') + ' ' + (e.message || '')).slice(0, 160) + '</div>';
+  }).join('');
+}
+
+function renderMac(d) {
+  const m = d.mac || {};
+  setChip('chip-mac', 'Mac', '在线', 'on');
+  $('#mac-cpu').innerHTML = fNum(m.cpu) + '<small> %</small>';
+  pushHist('mac_cpu', m.cpu);
+  spark('sp-mac-cpu', hist.mac_cpu, '#3fb950');
+  if (m.mem_total) {
+    const u = fGB(m.mem_used), t = fGB(m.mem_total);
+    $('#mac-mem').innerHTML = fNum(m.mem_percent) + '<small> %</small>';
+    $('#mac-mem-sub').textContent = u.toFixed(1) + ' / ' + t.toFixed(1) + ' GB';
+    setBar('bar-mac-mem', m.mem_percent / 100);
+    pushHist('mac_mem', m.mem_percent);
+    spark('sp-mac-mem', hist.mac_mem, '#3fb950');
+  }
+  const la = m.loadavg || [];
+  const cores = m.cpu_cores || (la.length ? la[0] : 1);
+  $('#mac-load').innerHTML = fNum(la[0], 2);
+  $('#mac-load-sub').textContent = la.length ?
+    '5m ' + fNum(la[1], 2) + ' · ' + cores + ' 核' : '';
+  $('#mac-up').innerHTML = m.uptime_s != null ? fDur(m.uptime_s) : '–';
+  $('#mac-up-sub').textContent = m.pid ? 'pid ' + m.pid + ' · ' + (m.source || '') : '';
+  const h = d.health || {};
+  const lanes = h.lanes || {};
+  const names = {separate: '分离', speakers: '声纹', preprocess: '预处理'};
+  $('#mac-dev').textContent = (h.device && h.device.mps) ? 'Apple M 系列 · MPS' : '';
+  $('#mac-lanes').innerHTML = Object.entries(lanes).map(([k, v]) => {
+    const full = v.busy + v.pending >= v.max;
+    return '<span class="lane' + (full ? ' full' : '') + '">' + (names[k] || k) +
+      ' <b>' + (v.busy + v.pending) + '/' + v.max + '</b>' +
+      (v.pending ? '<i>+' + v.pending + '排队</i>' : '') + '</span>';
+  }).join('') || '<span class="dim">无道位信息</span>';
+  renderJobs(d);
+}
+
+const ST_ICON = {queued: '…', running: '▶', done: '✔', error: '✖', cancelled: '⏹'};
+const ST_CLS = {queued: 'pending', running: 'running', done: 'done',
+                error: 'error', cancelled: 'cancelled'};
+
+function renderJobs(d) {
+  const el = $('#mac-jobs');
+  const jobs = d.jobs || [];
+  if (!jobs.length) {
+    el.innerHTML = '<div class="dim">暂无 Mac 任务记录（重启后清空）</div>';
+    return;
+  }
+  el.innerHTML = jobs.map(j => {
+    const dur = (j.finished || d.now) - (j.started || j.created);
+    return '<div class="j"><span class="k">' + esc(j.kind) + '</span>' +
+      '<span class="s ' + (ST_CLS[j.state] || '') + '">' +
+      (ST_ICON[j.state] || '') + ' ' + esc(j.state) + '</span>' +
+      '<span class="p">' + esc(j.message || '') +
+      (j.error ? ' — ' + esc(j.error) : '') + '</span>' +
+      '<span class="d">' + fDur(dur) + '</span></div>';
+  }).join('');
+}
+
+function renderTasks(list) {
+  const el = $('#win-tasks');
+  if (!list || !list.length) {
+    el.innerHTML = '<div class="dim">无任务</div>';
+    return;
+  }
+  el.innerHTML = list.map(t => {
+    const st = t.status || '';
+    const cls = ST_CLS[st] || st;
+    const prog = (st === 'running' || st === 'pending') && t.progress != null ?
+      Math.round(t.progress * 100) : null;
+    const created = t.created ? new Date(t.created * 1000).toTimeString().slice(0, 5) : '';
+    return '<div class="task"><div class="t-head">' +
+      '<span class="t-kind">' + esc(t.kind) + '</span>' +
+      '<span class="t-st ' + cls + '">' + (ST_ICON[st] || '') + ' ' + esc(st) + '</span>' +
+      '<span class="t-msg">' + esc(t.message || '') + '</span>' +
+      '<span class="dim">' + created + '</span></div>' +
+      (prog != null ? '<div class="bar"><i style="width:' + prog + '%"></i></div>' : '') +
+      '</div>';
+  }).join('');
+}
+
+function setLog(preId, metaId, lines) {
+  const pre = document.getElementById(preId);
+  const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
+  const arr = lines || [];
+  pre.innerHTML = arr.map(l => {
+    if (/ERROR|Traceback|失败|CRITICAL/.test(l)) return '<span class="e">' + esc(l) + '</span>';
+    if (/WARNING|警告/.test(l)) return '<span class="w">' + esc(l) + '</span>';
+    return esc(l);
+  }).join('\n') || '<span class="dim">（暂无日志）</span>';
+  document.getElementById(metaId).textContent = arr.length ? arr.length + ' 行' : '';
+  if (stick) pre.scrollTop = pre.scrollHeight;
+}
+
+/* ── 主循环 ───────────────────────────────────────────── */
+async function tick() {
+  try {
+    const r = await fetch('/monitor/data', {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    lastData = d;
+    renderWin(d);
+    renderMac(d);
+    renderTasks(d.win ? d.win.tasks : []);
+    setLog('log-win', 'win-log-meta', d.win ? d.win.logs : []);
+    const macLines = [].concat(
+      (d.events || []).slice(-60).map(e =>
+        new Date(e.ts * 1000).toTimeString().slice(0, 8) + ' [event] ' + e.msg),
+      d.worker_log || []);
+    setLog('log-mac', 'mac-log-meta', macLines.slice(-160));
+  } catch (e) {
+    setChip('chip-mac', 'Mac', '离线', 'off');
+    if (lastData) { /* 保留最后一帧画面，只更新徽章 */ }
+  }
+}
+
+setInterval(tick, 4000);
+tick();
+
+setInterval(() => {
+  $('#clock').textContent = new Date().toTimeString().slice(0, 8);
+}, 1000);
+$('#clock').textContent = new Date().toTimeString().slice(0, 8);
+
+/* ── 全屏 / 亮屏（副屏挂机） ───────────────────────────── */
+$('#btn-fs').onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen().catch(() => {});
+};
+let wakeLock = null, wantWake = false;
+async function reqWake() {
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    $('#btn-wake').classList.add('on');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch (e) { /* 不支持就算了 */ }
+}
+$('#btn-wake').onclick = async () => {
+  wantWake = !wantWake;
+  if (wantWake && !wakeLock) await reqWake();
+  if (!wantWake && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  $('#btn-wake').classList.toggle('on', wantWake);
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && wantWake && !wakeLock) reqWake();
+});
+</script>
+</body>
+</html>
