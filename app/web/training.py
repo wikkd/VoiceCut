@@ -569,6 +569,10 @@ def _archive_stale_checkpoints(settings: dict, exp: str, log) -> None:
             dst = expd / f"{d.name}.pre{stamp}"
             shutil.move(str(d), str(dst))
             log(f"数据已变化（指纹不同），旧断点归档 → {dst.name}（本次从头训练）")
+        # 归档把整个目录（含 write_training_configs 预建的空目录）搬走了，
+        # 必须原地重建再写指纹——否则 write_text FileNotFoundError，
+        # 任务即死（实测 2026-10-01 连杀两次提交）
+        d.mkdir(parents=True, exist_ok=True)
         sig_file.write_text(cur_sig, encoding="utf-8")
 
 

@@ -527,7 +527,109 @@ def write_training_configs(settings: dict, exp: str, *,
     s2_data["name"] = exp
     s2_data["version"] = version
     s2p.write_text(json.dumps(s2_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_train_wrappers(root, "tmp_s1.yaml", "tmp_s2.json")
     return str(s1p), str(s2p)
+
+
+# ── 训练包装脚本（单卡 Windows 适配） ────────────────────
+# s1/s2_train_single.py 的头三行把 config/chdir/sys.path 钉死在生成时的根。
+# 这些文件可能来自旧检出搬迁残留（实测：D 盘路径残留，本机新根的
+# TEMP/tmp_s2.json 根本不被读 → 训练读旧配置 FileNotFoundError）。
+# 每轮训练前按当前根重新生成——monkeypatch 块是本仓库 fork 的单卡适配，
+# 保持与模板逐字一致。
+_TRAIN_WRAPPER_TEMPLATE = '''import sys
+import os
+
+sys.argv = ["{module}.py", {argv}]
+os.chdir(r"{gsv_dir}")
+sys.path.insert(0, r"{gsv_dir}")
+
+{patch}
+from {module} import main
+
+if __name__ == "__main__":
+{tail}'''
+
+_S2_PATCH = '''import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+# Monkey-patch dist.init_process_group to no-op on Windows
+_orig_init = dist.init_process_group
+def _fake_init(*args, **kwargs):
+    pass
+dist.init_process_group = _fake_init
+
+# Monkey-patch DDP to be a passthrough wrapper
+from torch.nn.parallel import DistributedDataParallel as RealDDP
+class FakeDDP(RealDDP):
+    def __init__(self, module, **kwargs):
+        # Skip RealDDP.__init__, just store the module
+        torch.nn.Module.__init__(self)
+        self.module = module
+    def forward(self, *args, **kwargs):
+        return self.module(*args, **kwargs)
+
+import torch.nn.parallel
+torch.nn.parallel.DistributedDataParallel = FakeDDP'''
+
+_S1_PATCH = '''import torch
+import pathlib
+torch.serialization.add_safe_globals([pathlib.WindowsPath])
+
+import torch.distributed as dist
+import torch
+
+# Fake distributed
+def _fake_init(*args, **kwargs):
+    pass
+dist.init_process_group = _fake_init
+dist.get_world_size = lambda: 1
+dist.get_rank = lambda: 0
+dist.is_initialized = lambda: True
+dist.barrier = lambda: None
+
+class _FakeGroup:
+    def monitored_barrier(self, *a, **kw): pass
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+dist.new_group = lambda *a, **kw: _FakeGroup()
+dist.destroy_process_group = lambda *a, **kw: None
+
+# Patch Trainer to force single-process
+import pytorch_lightning
+_orig_trainer_init = pytorch_lightning.Trainer.__init__
+def _patched_trainer_init(self, *args, **kwargs):
+    kwargs["strategy"] = "auto"
+    kwargs["devices"] = 1
+    _orig_trainer_init(self, *args, **kwargs)
+pytorch_lightning.Trainer.__init__ = _patched_trainer_init'''
+
+_S1_TAIL = '''    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-c", "--config_file", type=str, default="configs/s1longer.yaml")
+    args = parser.parse_args()
+    main(args)'''
+
+
+def _write_train_wrappers(root: Path, s1_yaml: str, s2_json: str) -> None:
+    """按当前根重生成 s1/s2_train_single.py（单卡 Windows 适配包装）。
+
+    旧实现只写配置不动包装——包装里的 D 盘残留路径会让训练读错配置
+    （2026-10-01 实测）。每次写配置时一并重写，路径永远指向当前根。
+    """
+    gsv_dir = root / "GPT_SoVITS"
+    common = {"gsv_dir": str(gsv_dir)}
+    (root / "s2_train_single.py").write_text(
+        _TRAIN_WRAPPER_TEMPLATE.format(
+            module="s2_train", argv=f'"--config", r"{root / "TEMP" / s2_json}"',
+            patch=_S2_PATCH, tail="    main()", **common),
+        encoding="utf-8")
+    (root / "s1_train_single.py").write_text(
+        _TRAIN_WRAPPER_TEMPLATE.format(
+            module="s1_train", argv=f'"--config_file", r"{root / "TEMP" / s1_yaml}"',
+            patch=_S1_PATCH, tail=_S1_TAIL, **common),
+        encoding="utf-8")
 
 def _latest(files, pat: str):
     """按 mtime 取最新——只按 epoch 号挑会把上一轮的旧 e40 注册成本轮产物

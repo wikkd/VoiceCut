@@ -133,6 +133,16 @@ def test_write_training_configs(tmp_path: Path) -> None:
 
     # 断点目录必须预建：不建的话 s2_train 首次存盘 shutil.move 报 WinError 3
     assert (root / "logs" / "exp1" / "logs_s2_v2").is_dir()
+
+    # 包装脚本按当前根重生成——磁盘上的残留（如 D 盘旧检出的搬迁拷贝）
+    # 会让训练 chdir/读配置全指向错误位置（2026-10-01 实测 FileNotFoundError）
+    s2w = (root / "s2_train_single.py").read_text(encoding="utf-8")
+    s1w = (root / "s1_train_single.py").read_text(encoding="utf-8")
+    assert str(root / "TEMP" / "tmp_s2.json") in s2w
+    assert str(root / "GPT_SoVITS") in s2w and "FakeDDP" in s2w
+    assert str(root / "TEMP" / "tmp_s1.yaml") in s1w
+    assert "import argparse" in s1w            # __main__ 里要用（NameError 回归）
+    assert "D:/projects" not in s2w and "D:/projects" not in s1w
     assert (root / "logs" / "exp1" / "logs_s1_v2").is_dir()
 
 

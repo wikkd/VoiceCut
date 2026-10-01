@@ -208,3 +208,42 @@ def test_mark_resumed_prevents_reecho(tm) -> None:
     assert all(r["id"] != tid for r in manager.interrupted_resume_payloads())
     row = conn.execute("SELECT status, message FROM tasks WHERE id=?", (tid,)).fetchone()
     assert row["status"] == "cancelled" and "newtask1" in row["message"]
+
+
+def test_archive_stale_checkpoints_recreates_dir(tmp_path) -> None:
+    """归档搬走断点目录后必须原地重建再写指纹。
+
+    回归：2026-10-01 归档后 sig_file.write_text 打在被搬空的原路径上 →
+    FileNotFoundError，连续两次提交死在同一处；S2 的 2 小时断点也被
+    误归档。修复后：归档 → 重建空目录 → 写入当前 sig，且下次指纹命中
+    不再归档。
+    """
+    import json
+
+    from app.web import training as training_mod
+
+    root = tmp_path / "gsv"
+    expd = root / "logs" / "exp1"
+    (expd / "logs_s2_v2ProPlus").mkdir(parents=True)
+    (expd / "logs_s2_v2ProPlus" / "G_590.pth").write_bytes(b"x")
+    # 断点目录里记录的是上一轮的旧指纹
+    (expd / "logs_s2_v2ProPlus" / ".vc_train_sig").write_text("oldsig", encoding="utf-8")
+    (expd / ".vc_export_done.json").write_text(
+        json.dumps({"sig": "cursig"}), encoding="utf-8")
+    settings = {"root": str(root), "exp_root": "logs"}
+
+    logs: list[str] = []
+    training_mod._archive_stale_checkpoints(settings, "exp1", logs.append)
+
+    assert any("归档" in ln for ln in logs)
+    assert (expd / "logs_s2_v2ProPlus" / ".vc_train_sig").read_text(
+        encoding="utf-8") == "cursig"          # 新指纹落在原路径，不再 FileNotFoundError
+    assert not (expd / "logs_s2_v2ProPlus" / "G_590.pth").exists()  # 旧断点已归档
+    archived = list(expd.glob("logs_s2_v2ProPlus.pre*"))
+    assert len(archived) == 1 and (archived[0] / "G_590.pth").exists()
+
+    # 二次运行：指纹命中，不再归档
+    logs2: list[str] = []
+    training_mod._archive_stale_checkpoints(settings, "exp1", logs2.append)
+    assert logs2 == []
+    assert len(list(expd.glob("logs_s2_v2ProPlus.pre*"))) == 1
