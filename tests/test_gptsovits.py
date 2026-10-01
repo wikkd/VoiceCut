@@ -206,6 +206,25 @@ def test_build_dataset_val_holdout(sample_wav: Path, tmp_path: Path) -> None:
         assert ln.split("|")[2] == "ja"
 
 
+def test_build_dataset_min_score_passthrough(sample_wav: Path, tmp_path: Path) -> None:
+    """min_score 必须透传到 export_dataset——训练管线按它过滤低分段。
+
+    回归：2026-10-01 重建版漏了该参数，A/B 实验提交后
+    ``build_dataset() got an unexpected keyword argument 'min_score'``。
+    """
+    root = _fake_root(tmp_path)
+    settings = _settings(root)
+    segs = [DatasetSegment(start=0.1 + i * 0.05, end=1.2 + i * 0.05,
+                           text=f"text{i}", item_id="i1", language="ja",
+                           speaker="role1", score=50.0) for i in range(4)]
+    out = gptsovits.build_dataset(settings, "exp1", segs, {"i1": str(sample_wav)},
+                                  speaker="role1", language="ja", min_score=85.0)
+    assert out["count"] == 0  # 全部低于 85 → 全被过滤
+    out2 = gptsovits.build_dataset(settings, "exp2", segs, {"i1": str(sample_wav)},
+                                   speaker="role1", language="ja", min_score=0.0)
+    assert out2["count"] == 4
+
+
 def test_training_api_endpoints(tmp_path: Path) -> None:
     from app.config import AppConfig
     from app.server import create_app

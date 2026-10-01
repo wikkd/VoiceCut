@@ -151,6 +151,7 @@ def build_dataset(
     speaker: str = "",
     language: str = "ja",
     val_ratio: float = 0.0,
+    min_score: float = 0.0,
     tasks=None,
     task_id: str | None = None,
 ) -> dict:
@@ -161,7 +162,7 @@ def build_dataset(
         sources, segments, out_dir,
         speaker=speaker or exp, language=language,
         sample_rate=32000, trim=True, normalize=True,
-        layout="flat", tasks=tasks, task_id=task_id,
+        layout="flat", min_score=min_score, tasks=tasks, task_id=task_id,
     )
     # 预留验证集：每 N 条抽 1 条进 val_list.txt（确定性，与现有导出语义一致）
     if val_ratio and val_ratio > 0:
