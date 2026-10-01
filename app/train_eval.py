@@ -173,12 +173,13 @@ def _infer_unreachable(exc: Exception) -> bool:
                                 "拒绝", "Failed to establish"))
 
 
-def _default_infer(settings, exp, text, ref_wav, prompt_text, lang) -> bytes:
+def _default_infer(settings, exp, text, ref_wav, prompt_text, lang,
+                   weights: dict | None = None) -> bytes:
     from app import gptsovits as gptsovits_mod
 
     return gptsovits_mod.infer(settings, exp, text=text, ref_wav=ref_wav,
                                prompt_text=prompt_text, text_lang=lang,
-                               prompt_lang=lang,
+                               prompt_lang=lang, weights=weights,
                                log_cb=lambda s: _log.info("%s", s))
 
 
@@ -249,8 +250,13 @@ def run_eval(settings, exp: str, *, workdir: str | Path, limit: int = 30,
         clips = pick_val_clips(exp_dir, limit=limit, names=names)
     if not clips:
         return None
-    infer_fn = infer_fn or (lambda exp_, text, ref, prompt, lang:
-                            _default_infer(settings, exp_, text, ref, prompt, lang))
+    if infer_fn is None:
+        # weights 必须真传进合成：start_api 按权重指纹换档重启 api。
+        # 2026-10-01 教训：只拿 weights 命名输出目录、不进 infer →
+        # 自动选版每档评的都是同一份 e30，档位差异全是采样噪声。
+        infer_fn = (lambda exp_, text, ref, prompt, lang:
+                    _default_infer(settings, exp_, text, ref, prompt, lang,
+                                   weights=weights))
     asr_fn = asr_fn or (lambda p, lang: _default_asr(p, lang,
                                                      settings.get("hq_model") or "large-v3"))
     embed_fn = embed_fn or _default_embed

@@ -205,3 +205,25 @@ def test_run_eval_aborts_when_api_unreachable(tmp_path: Path) -> None:
             infer_fn=_dead, asr_fn=lambda p, lang: "", embed_fn=lambda p: None,
             log=lambda s: None)
     assert calls["n"] == 1
+
+
+def test_run_eval_passes_weights_to_infer(tmp_path: Path, monkeypatch) -> None:
+    """weights 必须真传进合成——否则自动选版每档评的都是同一份权重（噪声）。"""
+    seen = []
+    root = tmp_path / "gpt"
+    (root / "logs" / "expw").mkdir(parents=True)
+    _mk_wav(root / "logs" / "expw" / "v1.wav", 4.0)
+    (root / "logs" / "expw" / "val_list.txt").write_text(
+        f"{root}/logs/expw/v1.wav|spk|ja|一。二。三。\n", encoding="utf-8")
+
+    def _fake_infer(settings, exp, text, ref_wav, prompt_text, lang, weights=None):
+        seen.append(weights)
+        return b"RIFF"
+
+    monkeypatch.setattr(train_eval, "_default_infer", _fake_infer)
+    w = {"epoch": 15, "gpt": "a.ckpt", "sovits": "b.pth"}
+    train_eval.run_eval({"root": str(root), "exp_root": "logs"}, "expw",
+                        workdir=tmp_path, weights=w,
+                        asr_fn=lambda p, lang: "", embed_fn=lambda p: None,
+                        log=lambda s: None)
+    assert seen and seen[0] == w
