@@ -11,6 +11,9 @@ chcp 65001 >nul
 set "PROJ=C:\Users\FrostStarInquire\Desktop\VoiceCut"
 set "PY=%PROJ%\.venv\Scripts\python.exe"
 set "LOGDIR=%PROJ%\workdir\logs"
+rem ffmpeg（S2 训练逐条解码用）只在 D:\ffmpeg，注册表 PATH 没有它——
+rem 2026-10-01 教训：开机自启的服务没 ffmpeg → S2 全样本加载失败。
+set "PATH=D:\ffmpeg;%PATH%"
 
 if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 
