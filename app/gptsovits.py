@@ -348,11 +348,12 @@ def run_preprocess(settings: dict, exp: str, *, version: str = "v2",
 
 # ── 子进程执行 ──────────────────────────────────────────
 def _proc_env(root: Path, step_env: dict | None = None) -> dict:
-    """子进程环境：当前 GSV 根在 sys.path 最前。
+    """子进程环境：当前 GSV 根的盘符视图钉死在最前。
 
-    GSV venv 里可能残留指向旧检出的 users.pth（实测：D 盘旧检出把 tools/
-    text 抢先解析走，i18n 的 relpath 跨盘符直接 ValueError，2026-10-01）。
-    PYTHONPATH 优先于 site/.pth，把当前根放最前即免疫。"""
+    GPT-SoVITS 是 junction（C 盘入口 → D 盘实体），venv 里的 users.pth 又把
+    D 盘真实路径塞进 sys.path——一旦 tools/text 按 D: 解析而 cwd 停在 C:，
+    i18n 的 relpath 跨盘符直接 ValueError（实测 2026-10-01 预处理全挂）。
+    PYTHONPATH 优先于 site/.pth，把当前根视图放最前即免疫。"""
     env = dict(os.environ)
     if step_env:
         env.update({k: str(v) for k, v in step_env.items()})
@@ -615,8 +616,9 @@ _S1_TAIL = '''    import argparse
 def _write_train_wrappers(root: Path, s1_yaml: str, s2_json: str) -> None:
     """按当前根重生成 s1/s2_train_single.py（单卡 Windows 适配包装）。
 
-    旧实现只写配置不动包装——包装里的 D 盘残留路径会让训练读错配置
-    （2026-10-01 实测）。每次写配置时一并重写，路径永远指向当前根。
+    GPT-SoVITS 是 junction，磁盘上的包装可能钉着另一盘符视图的路径
+    （chdir/config 与其他环节视图混用 → 读错配置，2026-10-01 实测）。
+    每轮写配置时一并重写，视图与本次运行完全一致。
     """
     gsv_dir = root / "GPT_SoVITS"
     common = {"gsv_dir": str(gsv_dir)}
