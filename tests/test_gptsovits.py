@@ -593,3 +593,36 @@ def test_start_api_failure_reports_drained_tail(tmp_path: Path, monkeypatch) -> 
     with pytest.raises(RuntimeError, match="out of memory"):
         gptsovits.start_api(_settings(root), "exp",
                             weights={"gpt": "a.ckpt", "sovits": "b.pth"})
+
+
+def test_infer_params_passthrough(tmp_path, monkeypatch) -> None:
+    """seed/temperature/text_split_method 必须进请求体（参数扫描的前提）。"""
+    captured = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"RIFF"
+
+    def _fake_urlopen(req, timeout=None):
+        captured.append(json.loads(req.data.decode("utf-8")))
+        return _Resp()
+
+    monkeypatch.setattr(gptsovits.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(gptsovits, "start_api", lambda *a, **k: True)
+    settings = {"root": str(tmp_path), "api_port": 9880}
+    gptsovits.infer(settings, "exp", text="あ", ref_wav="r.wav", prompt_text="あ",
+                    seed=42, temperature=0.8, text_split_method="cut0")
+    assert captured[0]["seed"] == 42
+    assert captured[0]["temperature"] == 0.8
+    assert captured[0]["text_split_method"] == "cut0"
+    # 默认值保持历史行为
+    gptsovits.infer(settings, "exp", text="あ", ref_wav="r.wav", prompt_text="あ")
+    assert captured[1]["seed"] == -1
+    assert captured[1]["temperature"] == 1.0
+    assert captured[1]["text_split_method"] == "cut5"

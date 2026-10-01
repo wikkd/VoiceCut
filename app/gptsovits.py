@@ -810,27 +810,31 @@ def _expected_speech_s(text: str) -> float:
 
 def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
           prompt_text: str, text_lang: str = "ja", prompt_lang: str = "ja",
-          log_cb=None, weights: dict | None = None) -> bytes:
+          log_cb=None, weights: dict | None = None,
+          seed: int = -1, temperature: float = 1.0,
+          text_split_method: str = "cut5") -> bytes:
     """生产合成入口。带截断兜底：感叹短句等 GPT 提前停在评估里实测 ~15-25%，
     用户试听/批量导出时同样会发生——合成时长低于文本预期下限的 80% 视为
     截断，自动换 seed 重试最多 2 次（与 train_eval 的重试同源；时长仍不足
-    就按最后一次返回，不无限烧 GPU）。"""
+    就按最后一次返回，不无限烧 GPU）。
+    seed/temperature/text_split_method 可选注入（默认=历史行为），供
+    参数扫描在固定采样噪声下做对照。"""
     start_api(settings, exp, log_cb=log_cb, weights=weights)
     port = int(settings.get("api_port") or 9880)
     expect = _expected_speech_s(text)
 
-    def _one(seed: int, temperature: float) -> bytes:
+    def _one(s: int, t: float) -> bytes:
         body = {
             "text": text,
             "text_lang": text_lang,
             "ref_audio_path": str(ref_wav),
             "prompt_text": prompt_text,
             "prompt_lang": prompt_lang,
-            "top_k": 15, "top_p": 1.0, "temperature": temperature,
-            "text_split_method": "cut5", "batch_size": 1,
+            "top_k": 15, "top_p": 1.0, "temperature": t,
+            "text_split_method": text_split_method, "batch_size": 1,
             "batch_threshold": 0.75, "split_bucket": True,
             "speed_factor": 1.0, "fragment_interval": 0.3,
-            "seed": seed, "parallel_infer": True,
+            "seed": s, "parallel_infer": True,
         }
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/tts",
@@ -855,7 +859,7 @@ def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
         except Exception:  # noqa: BLE001
             return 0.0
 
-    wav = _one(-1, 1.0)
+    wav = _one(seed, temperature)
     if expect >= 2.0:  # <2s 的短句检测信噪比低，不兜底（评估路径有 ref 时长兜底）
         for attempt in range(2):
             got = _dur(wav)
@@ -863,7 +867,7 @@ def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
                 break
             if log_cb:
                 log_cb(f"疑似截断（{got:.1f}s < 预期 ≥{expect * 0.8:.1f}s），重试 {attempt + 1}/2")
-            wav = _one(-1 - attempt - 1, 1.0)
+            wav = _one(seed - attempt - 1, temperature)
     return wav
 
 # ── 导出/预处理指纹（断点防护：文本/源/list/版本任一变化 → 重导出） ──
