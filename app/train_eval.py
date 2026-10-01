@@ -162,6 +162,17 @@ def list_weight_pairs(settings: dict, exp: str) -> list[dict]:
             for n in sorted(set(gpts) & set(sovs))]
 
 
+def _infer_unreachable(exc: Exception) -> bool:
+    """推理服务连不上（拒绝连接）。
+
+    服务起不来时每条样本都会在 ~2s 内失败：不中止就会烧完
+    30 条 × N 档（2026-10-01 空转 6 分钟的教训），必须整档立即放弃。
+    """
+    s = str(exc)
+    return any(k in s for k in ("10061", "Connection refused",
+                                "拒绝", "Failed to establish"))
+
+
 def _default_infer(settings, exp, text, ref_wav, prompt_text, lang) -> bytes:
     from app import gptsovits as gptsovits_mod
 
@@ -221,6 +232,7 @@ def run_eval(settings, exp: str, *, workdir: str | Path, limit: int = 30,
     ``weights``：{"gpt": path, "sovits": path}——指定评估哪一档权重（自动
     选版时对每档各跑一遍）；None 用 discover_weights 的当前最新档。
     任何一条样本失败只跳过该条；全部失败 → samples=0。
+    推理服务连不上（拒绝连接）则整档立即中止——单条重试无意义。
     """
     from app import gptsovits as gptsovits_mod
 
@@ -271,6 +283,8 @@ def run_eval(settings, exp: str, *, workdir: str | Path, limit: int = 30,
             rec["error"] = str(exc)[:200]
             lines.append(rec)
             log(f"评估 {i + 1}/{len(clips)} 合成失败：{exc}")
+            if _infer_unreachable(exc):
+                raise RuntimeError(f"推理服务不可用，中止本档评估：{exc}") from exc
             continue
         try:
             hyp = asr_fn(synth, clip["lang"])

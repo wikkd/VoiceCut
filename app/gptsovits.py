@@ -705,6 +705,19 @@ def write_tts_infer(settings: dict, exp: str, weights: dict | None = None) -> st
     return str(yaml_path)
 
 
+def _drain_api_out(proc, tail) -> None:
+    """持续读子进程输出进 tail（保留末尾若干行供报错用）。
+
+    api_v2 启动日志量远超管道缓冲：无人读会让子进程卡死在 print 上、
+    永远绑不上端口（2026-10-01 评估全灭的根因），必须边起边排。
+    """
+    try:
+        for line in proc.stdout:  # type: ignore[union-attr]
+            tail.append(line.rstrip())
+    except Exception:  # noqa: BLE001  进程被杀时读循环正常 EOF/异常收尾
+        pass
+
+
 def api_running(settings: dict) -> bool:
     return _api_proc is not None and _api_proc.poll() is None
 
@@ -751,16 +764,20 @@ def start_api(settings: dict, exp: str, *, log_cb=None, weights: dict | None = N
         creationflags=flags,
     )
     _api_sig = sig
+    import threading as _threading
+    from collections import deque as _deque
+
+    api_tail: "deque[str]" = _deque(maxlen=40)
+    _drain_t = _threading.Thread(target=_drain_api_out, args=(_api_proc, api_tail),
+                                 daemon=True)
+    _drain_t.start()
     url = f"http://127.0.0.1:{port}/"
     waited = 0.0
     while waited < 240:
         if _api_proc.poll() is not None:
-            out = ""
-            try:
-                if _api_proc.stdout:
-                    out = _api_proc.stdout.read()[-2000:]
-            except Exception:  # noqa: BLE001
-                pass
+            # 排水线程可能还没读到 EOF，join 收尾再取完整尾部日志
+            _drain_t.join(timeout=3)
+            out = "\n".join(api_tail)[-2000:]
             _api_proc = None
             _api_sig = None
             raise RuntimeError("GPT-SoVITS 推理服务启动失败:\n" + out)
@@ -776,7 +793,7 @@ def start_api(settings: dict, exp: str, *, log_cb=None, weights: dict | None = N
             waited += 0.5
             if int(waited) % 15 == 0:
                 log_cb(f"等待推理服务就绪… {int(waited)}s")
-    raise RuntimeError("GPT-SoVITS 推理服务启动超时（120s）")
+    raise RuntimeError("GPT-SoVITS 推理服务启动超时（240s）")
 
 
 def _expected_speech_s(text: str) -> float:

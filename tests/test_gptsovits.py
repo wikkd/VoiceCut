@@ -560,3 +560,36 @@ def test_settings_whitelist_version_and_batch(tmp_path: Path) -> None:
     merged = gptsovits.load_settings(tmp_path)
     assert merged["version"] == "v2ProPlus"
     assert merged["batch_s2"] == 24
+
+
+def test_drain_api_out_keeps_tail() -> None:
+    """排水助手：读全部输出进 tail，且只保留末尾 maxlen 行。"""
+    import io
+    from collections import deque
+
+    class _P:
+        stdout = io.StringIO("".join(f"line{i}\n" for i in range(100)))
+
+    tail: "deque[str]" = deque(maxlen=5)
+    gptsovits._drain_api_out(_P(), tail)
+    assert list(tail) == [f"line{i}" for i in range(95, 100)]
+
+
+def test_start_api_failure_reports_drained_tail(tmp_path: Path, monkeypatch) -> None:
+    """api 启动即退：报错带尾部日志（排水线程不能和失败分支抢管道）。"""
+    import io
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = io.StringIO("loading bert\nCUDA out of memory\n")
+            self.args = None
+
+        def poll(self) -> int:
+            return 1  # 已退出
+
+    fake = _FakeProc()
+    monkeypatch.setattr(gptsovits.subprocess, "Popen", lambda *a, **k: fake)
+    root = _fake_root(tmp_path)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        gptsovits.start_api(_settings(root), "exp",
+                            weights={"gpt": "a.ckpt", "sovits": "b.pth"})

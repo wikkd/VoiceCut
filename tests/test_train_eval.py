@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from app import train_eval
 from app.db import get_conn, insert_training_run
@@ -183,3 +184,24 @@ def test_looks_truncated() -> None:
     assert train_eval._looks_truncated({"text": "一。二。三。四。五。", "hyp": "一。二。"})
     assert not train_eval._looks_truncated({"text": "一。二。三。", "hyp": "一。二。三。"})
     assert not train_eval._looks_truncated({"text": "", "hyp": ""})
+
+
+def test_run_eval_aborts_when_api_unreachable(tmp_path: Path) -> None:
+    """推理服务连不上：整档立即中止，而不是烧完 30 条 × N 档。"""
+    calls = {"n": 0}
+
+    def _dead(*a, **k):
+        calls["n"] += 1
+        raise RuntimeError("<urlopen error [WinError 10061] 由于目标计算机积极拒绝>")
+
+    root = tmp_path / "gpt"
+    (root / "logs" / "exp3").mkdir(parents=True)
+    _mk_wav(root / "logs" / "exp3" / "v1.wav", 4.0)
+    (root / "logs" / "exp3" / "val_list.txt").write_text(
+        f"{root}/logs/exp3/v1.wav|spk|ja|一。二。三。\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="推理服务不可用"):
+        train_eval.run_eval(
+            {"root": str(root), "exp_root": "logs"}, "exp3", workdir=tmp_path,
+            infer_fn=_dead, asr_fn=lambda p, lang: "", embed_fn=lambda p: None,
+            log=lambda s: None)
+    assert calls["n"] == 1
