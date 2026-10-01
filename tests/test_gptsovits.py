@@ -75,6 +75,26 @@ def test_preprocess_steps_env(tmp_path: Path) -> None:
     assert e2["s2config_path"] == str(root / "GPT_SoVITS" / "configs" / "s2.json")
 
 
+def test_proc_env_pins_current_root_first(tmp_path: Path, monkeypatch) -> None:
+    """子进程 PYTHONPATH 必须把当前 GSV 根放最前。
+
+    回归：2026-10-01 venv 里残留 users.pth 指向 D 盘旧检出，tools/text 被
+    抢先解析，i18n 的 relpath 跨盘符 ValueError → 预处理步骤 1 全挂。
+    PYTHONPATH 优先于 site/.pth，放当前根即免疫；已有 PYTHONPATH 追加在后。
+    """
+    root = tmp_path / "gsv"
+    root.mkdir()
+    monkeypatch.setenv("PYTHONPATH", r"D:\stale\other")
+    env = gptsovits._proc_env(root, {"inp_text": "x"})
+    parts = env["PYTHONPATH"].split(os.pathsep)
+    assert parts[0] == str(root)
+    assert parts[1] == str(root / "GPT_SoVITS")
+    assert r"D:\stale\other" in parts           # 原值保留在后面，不清除
+    assert env["inp_text"] == "x"               # step env 照常合入
+    env2 = gptsovits._proc_env(root)            # 训练路径：无 step env
+    assert env2["PYTHONPATH"].startswith(str(root))
+
+
 def test_write_training_configs(tmp_path: Path) -> None:
     root = _fake_root(tmp_path)
     # 出厂配置是唯一模板来源；TEMP 里的旧产物必须被重新生成覆盖

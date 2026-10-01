@@ -347,19 +347,33 @@ def run_preprocess(settings: dict, exp: str, *, version: str = "v2",
 
 
 # ── 子进程执行 ──────────────────────────────────────────
+def _proc_env(root: Path, step_env: dict | None = None) -> dict:
+    """子进程环境：当前 GSV 根在 sys.path 最前。
+
+    GSV venv 里可能残留指向旧检出的 users.pth（实测：D 盘旧检出把 tools/
+    text 抢先解析走，i18n 的 relpath 跨盘符直接 ValueError，2026-10-01）。
+    PYTHONPATH 优先于 site/.pth，把当前根放最前即免疫。"""
+    env = dict(os.environ)
+    if step_env:
+        env.update({k: str(v) for k, v in step_env.items()})
+    paths = [str(root), str(root / "GPT_SoVITS")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    return env
+
+
 def run_step(settings: dict, step: dict, *, log_cb=None, cancelled_cb=None) -> None:
     root = require_root(settings)
-    env = dict(os.environ)
-    env.update({k: str(v) for k, v in step["env"].items()})
     cmd = [settings["python"], step["script"]]
-    _run_proc(cmd, cwd=root, env=env, label=step["name"],
+    _run_proc(cmd, cwd=root, env=_proc_env(root, step["env"]), label=step["name"],
               log_cb=log_cb, cancelled_cb=cancelled_cb)
 
 
 def run_training(settings: dict, stage: str, *, log_cb=None, cancelled_cb=None) -> None:
     root = require_root(settings)
     script = "s2_train_single.py" if stage == "s2" else "s1_train_single.py"
-    _run_proc([settings["python"], script], cwd=root, env=dict(os.environ),
+    _run_proc([settings["python"], script], cwd=root, env=_proc_env(root),
               label="SoVITS(S2)" if stage == "s2" else "GPT(S1)",
               log_cb=log_cb, cancelled_cb=cancelled_cb)
 
