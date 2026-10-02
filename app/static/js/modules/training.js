@@ -498,9 +498,63 @@ export function createTraining(ctx) {
       <button id="btn-train-infer" class="btn primary" ${trained ? "" : "disabled"}>合成试听</button>
       <audio id="train-infer-audio" class="train-infer-audio" controls hidden></audio>
       <div class="infer-ref">${trained ? "" : "需要先训练出 GPT + SoVITS 权重才能试听"}</div>
+      <details class="batch-infer-panel" ${trained ? "" : "disabled"}>
+        <summary>批量合成（配音导出）</summary>
+        <label>台词列表 <textarea id="tf-batch-texts" rows="6" placeholder="每行一句，最多 200 句"></textarea></label>
+        <button id="btn-batch-infer" class="btn">开始批量合成</button>
+        <div id="batch-infer-status" class="infer-ref"></div>
+        <a id="batch-infer-zip" class="btn" hidden>下载 zip</a>
+      </details>
     `;
     const inferBtn = $("#btn-train-infer");
     if (inferBtn) inferBtn.addEventListener("click", doInfer);
+    const batchBtn = $("#btn-batch-infer");
+    if (batchBtn) batchBtn.addEventListener("click", doBatchInfer);
+  }
+
+  async function doBatchInfer() {
+    const r = trainRoleSel();
+    if (!r) return;
+    const el = $("#tf-batch-texts");
+    const texts = (el ? el.value : "").split("\n").map(s => s.trim()).filter(Boolean);
+    if (!texts.length) return toast("请输入台词（每行一句）");
+    if (texts.length > 200) return toast("单批最多 200 句");
+    const btn = $("#btn-batch-infer"), st = $("#batch-infer-status"), zipA = $("#batch-infer-zip");
+    if (btn) { btn.disabled = true; btn.textContent = "批量合成中…"; }
+    if (st) st.textContent = `已提交 ${texts.length} 句，逐句择优合成中（每句约 10~40s）…`;
+    if (zipA) zipA.hidden = true;
+    try {
+      const j = await api(`/api/training/roles/${r.id}/batch-infer`, { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_id: state.currentProject ? state.currentProject.id : null,
+          exp_name: r.exp, texts,
+        }) });
+      // 轮询任务
+      const tid = j.task_id;
+      const poll = setInterval(async () => {
+        try {
+          const t = await api(`/api/tasks/${tid}`);
+          if (st) st.textContent = t.message || "合成中…";
+          if (t.status === "done") {
+            clearInterval(poll);
+            const res = t.result || {};
+            if (st) st.textContent = `完成 ${res.ok}/${res.total} 句`;
+            if (zipA && res.zip) { zipA.href = res.zip; zipA.hidden = false; }
+            if (btn) { btn.disabled = false; btn.textContent = "开始批量合成"; }
+          } else if (t.status === "error" || t.status === "cancelled") {
+            clearInterval(poll);
+            if (st) st.textContent = "失败: " + (t.message || t.status);
+            if (btn) { btn.disabled = false; btn.textContent = "开始批量合成"; }
+          }
+        } catch (e) { /* 下轮再试 */ }
+      }, 3000);
+      toast("批量合成已开始");
+    } catch (e) {
+      if (st) st.textContent = "";
+      if (btn) { btn.disabled = false; btn.textContent = "开始批量合成"; }
+      toast("提交失败: " + e.message, 8000);
+    }
   }
 
   async function saveTrainConfig() {

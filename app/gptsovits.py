@@ -1071,6 +1071,34 @@ def infer_best_of_n(settings: dict, exp: str, *, text: str, ref_wav: str,
     log_cb(f"择优完成（{best[2]}）")
     return best[1]
 
+def loudnorm_wav(wav_bytes: bytes, *, target_i: float = -16.0) -> bytes:
+    """合成音频响度归一（EBU R128 loudnorm 单遍）。
+
+    GPT-SoVITS 输出响度随 ref/采样波动（实测 MOS 低分条目常见于响度异常），
+    统一拉到 target LUFS 让批量导出的音频听感一致。ffmpeg 不可用或失败时
+    原样返回（不阻塞合成主链）。"""
+    import os as _os
+
+    try:
+        from app.config import find_ffmpeg
+        ff = find_ffmpeg()
+    except Exception:  # noqa: BLE001
+        return wav_bytes
+    flags = subprocess.CREATE_NO_WINDOW if _os.name == "nt" else 0
+    try:
+        p = subprocess.run(
+            [ff, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-af", f"loudnorm=I={target_i}:TP=-1.5:LRA=11",
+             "-ar", "32000", "-ac", "1", "-f", "wav", "pipe:1"],
+            input=wav_bytes, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, creationflags=flags, timeout=120)
+        if p.returncode == 0 and len(p.stdout) > 44:
+            return p.stdout
+    except Exception:  # noqa: BLE001
+        pass
+    return wav_bytes
+
+
 # ── 导出/预处理指纹（断点防护：文本/源/list/版本任一变化 → 重导出） ──
 _EXPORT_MARKER = ".vc_export_done.json"
 

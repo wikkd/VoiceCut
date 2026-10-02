@@ -500,11 +500,15 @@ def api_training_logs(role_id: str) -> object:
                     "truncated": truncated, "size": size})
 
 
-def _pick_ref_clip(segs: list, sources: dict) -> tuple:
+def _pick_ref_clip(segs: list, sources: dict, text: str = "") -> tuple:
+    """参考音频选择。``text``（要合成的文本）非空时走智能选择：按合成文本
+    tier 挑同层 ref（感叹配感叹、长句配长句），抬声纹相似度与情绪传达；
+    空 text 退回旧的「时长贴近 4s + 高分」逻辑（角色样音等调用方）。"""
     if not segs:
         raise RuntimeError("该角色没有可用片段可作参考")
-    # ref 是音色的唯一来源：♪ 音符文本的片段（哼唱/间奏，曾含带限音频）
-    # 会把特征直接复制进输出（曾致「合成音频完全不可听」），先剔除。
+    if text:
+        from app.train_eval import pick_ref_for_text
+        return pick_ref_for_text(segs, sources, text)
     candidates = [s for s in segs if "♪" not in (s.text or "")] or segs
     best = candidates[0]
     best_score = float("inf")
@@ -1244,7 +1248,7 @@ def api_training_infer(role_id: str) -> object:
     if ref_wav is None:
         segs, sources = _ref_sources(c, project_id, role_id,
                                      set(role.get("train_exclude") or []))
-        ref_wav, prompt_text = _pick_ref_clip(segs, sources)
+        ref_wav, prompt_text = _pick_ref_clip(segs, sources, text=text)
     out_dir = c.cfg.workdir / "training"
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / f"{exp}.infer.log"
@@ -1269,6 +1273,8 @@ def api_training_infer(role_id: str) -> object:
                 settings, exp, text=text, ref_wav=str(ref_wav),
                 prompt_text=prompt_text, text_lang=lang, prompt_lang=lang,
                 log_cb=_log)
+        if body.get("loudnorm", True):
+            wav = gptsovits_mod.loudnorm_wav(wav)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 500
     result_path = out_dir / f"infer_{exp}.wav"
@@ -1285,3 +1291,98 @@ def api_training_infer_audio(exp: str) -> object:
     if not p.exists():
         return jsonify({"error": "未找到合成音频"}), 404
     return send_from_directory(p.parent, p.name, mimetype="audio/wav")
+
+
+# ── 批量合成（配音导出）：台词列表 → 逐句择优 → zip 打包 ──────────
+
+
+@bp.post("/api/training/roles/<role_id>/batch-infer")
+def api_training_batch_infer(role_id: str) -> object:
+    """批量合成：body.texts=[台词,...]，逐句 Best-of-N 择优 + loudnorm，
+    zip 打包落盘，返回任务 id（任务 result 里有 zip 下载地址与逐句清单）。"""
+    c = ctx()
+    body = request.get_json(force=True) or {}
+    project_id = body.get("project_id") or c.default_project_id()
+    role = next((ch for ch in c.project_pool(project_id) if ch["id"] == role_id), None)
+    if not role:
+        return jsonify({"error": "角色不存在"}), 404
+    texts = [t.strip() for t in (body.get("texts") or []) if t and t.strip()]
+    if not texts:
+        return jsonify({"error": "台词列表为空"}), 400
+    if len(texts) > 200:
+        return jsonify({"error": "单批最多 200 句"}), 400
+    with c.training_lock:
+        if role_id in c.training_tasks:
+            return jsonify({"error": "训练/合成进行中，请稍后再试"}), 409
+    exp = body.get("exp_name") or c.role_exp(
+        gptsovits_mod.load_settings(c.cfg.workdir), role)
+    tid = c.tasks.submit(_batch_infer_worker, c, project_id, role_id, role,
+                         exp, texts,
+                         {"best_of_n": int(body.get("best_of_n") or 3),
+                          "loudnorm": bool(body.get("loudnorm", True))},
+                         gpu=True, kind="tts")
+    return jsonify({"task_id": tid, "count": len(texts), "exp": exp})
+
+
+def _batch_infer_worker(c, project_id: str, role_id: str, role: dict,
+                        exp: str, texts: list, opts: dict) -> dict:
+    tid = c.tasks.current_task_id()
+    settings = gptsovits_mod.load_settings(c.cfg.workdir)
+    lang = gptsovits_mod.lang_map(settings.get("language") or "ja")
+    excluded = set(role.get("train_exclude") or [])
+    segs, sources = _ref_sources(c, project_id, role_id, excluded)
+    out_dir = c.cfg.workdir / "training" / f"batch_{gptsovits_mod.sanitize(exp)}_{int(time.time())}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n_bon = max(1, int(opts.get("best_of_n") or 3))
+    lines = []
+    for i, text in enumerate(texts, 1):
+        if tid:
+            c.tasks.update(tid, message=f"合成 {i}/{len(texts)}：{text[:24]}",
+                           progress=i / (len(texts) + 1))
+        try:
+            ref_wav, prompt_text = _pick_ref_clip(segs, sources, text=text)
+            common = dict(text=text, ref_wav=str(ref_wav),
+                          prompt_text=prompt_text, text_lang=lang,
+                          prompt_lang=lang)
+            if n_bon > 1:
+                wav = gptsovits_mod.infer_best_of_n(settings, exp, n=n_bon, **common)
+            else:
+                wav = gptsovits.infer(settings, exp, **common)
+            if opts.get("loudnorm", True):
+                wav = gptsovits_mod.loudnorm_wav(wav)
+            name = f"{i:03d}.wav"
+            (out_dir / name).write_bytes(wav)
+            lines.append({"index": i, "text": text, "file": name, "ok": True})
+        except Exception as exc:  # noqa: BLE001
+            lines.append({"index": i, "text": text, "ok": False,
+                          "error": str(exc)[:160]})
+    # manifest + zip
+    ok = [l for l in lines if l["ok"]]
+    (out_dir / "manifest.json").write_text(
+        json.dumps({"exp": exp, "role": role.get("name"), "lines": lines},
+                   ensure_ascii=False, indent=1), encoding="utf-8")
+    zip_path = out_dir / "batch.zip"
+    import zipfile
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+        for l in ok:
+            zf.write(out_dir / l["file"], l["file"])
+        zf.write(out_dir / "manifest.json", "manifest.json")
+    if tid:
+        c.tasks.update(tid, progress=1.0, message=f"完成 {len(ok)}/{len(texts)} 句")
+    return {"zip": f"/api/training/batch-audio/{zip_path.name}",
+            "dir": str(out_dir), "ok": len(ok), "total": len(texts),
+            "lines": lines}
+
+
+@bp.get("/api/training/batch-audio/<name>")
+def api_training_batch_audio(name: str) -> object:
+    """批量合成产物下载（zip；name 由 _batch_infer_worker 返回，不含路径）。"""
+    c = ctx()
+    safe = Path(name).name
+    if not safe.endswith(".zip") or "/" in safe or "\\" in safe:
+        return jsonify({"error": "bad name"}), 400
+    hits = sorted((c.cfg.workdir / "training").glob(f"batch_*/{safe}"))
+    if not hits:
+        return jsonify({"error": "not found"}), 404
+    return send_from_directory(hits[0].parent, safe, mimetype="application/zip",
+                               as_attachment=True)
