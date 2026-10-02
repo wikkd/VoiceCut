@@ -112,8 +112,11 @@ def pick_ref_for_text(segs, sources: dict, text: str, *,
     best = min(pool, key=_score)
     src_wav = sources[best.item_id]
 
-    # 切出片段 ref（缓存复用：同一 (素材,起,止) 只切一次）
-    cache = _Path(ref_dir) if ref_dir else _Path("workdir") / "training" / "ref_cache"
+    # 切出片段 ref（缓存复用：同一 (素材,起,止) 只切一次）。
+    # 路径必须是**绝对路径**——api_v2 是独立进程（cwd=GPT-SoVITS 根），
+    # 相对路径的基准目录与我们不同（实测「ref_cache/... not exists」400）。
+    cache = (_Path(ref_dir) if ref_dir
+             else _Path("workdir") / "training" / "ref_cache").resolve()
     cache.mkdir(parents=True, exist_ok=True)
     t0, t1 = float(best.start), float(best.end)
     ref_path = cache / f"ref_{best.item_id}_{t0:.2f}_{t1:.2f}.wav"
@@ -127,7 +130,7 @@ def pick_ref_for_text(segs, sources: dict, text: str, *,
         if data.ndim > 1:
             data = data.mean(axis=1)
         _sf.write(str(ref_path), data, sr, subtype="PCM_16")
-    return str(ref_path), best.text
+    return str(ref_path.resolve()), best.text
 
 
 def tier_of(text: str, dur: float, names: "list[str] | None" = None) -> str:
