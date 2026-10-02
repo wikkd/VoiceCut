@@ -626,3 +626,92 @@ def test_infer_params_passthrough(tmp_path, monkeypatch) -> None:
     assert captured[1]["seed"] == -1
     assert captured[1]["temperature"] == 1.0
     assert captured[1]["text_split_method"] == "cut5"
+
+
+# ── 合成兜底：seed 重试合法性 / 静音塌缩 / 复读 runaway ──────────
+
+
+def test_retry_seed_never_invalid() -> None:
+    """重试 seed 必须落在 [0, 2**32-1]：负 seed（默认 -1=随机）重试保持随机，
+    不再产出 -2/-3 打爆 np.random.seed（历次 400 根因）；固定 seed 递增取模。"""
+    assert gptsovits._retry_seed(-1, 0) == -1          # 随机保持随机
+    assert gptsovits._retry_seed(-1, 1) == -1
+    assert gptsovits._retry_seed(0, 0) == 1
+    assert gptsovits._retry_seed(0, 1) == 2
+    assert gptsovits._retry_seed(4294967295, 0) == 0   # 取模回卷
+    assert gptsovits._retry_seed(42, 2) == 45
+    for s in (-1, 0, 5, 4294967295):
+        for a in range(3):
+            v = gptsovits._retry_seed(s, a)
+            assert v == -1 or 0 <= v <= 2**32 - 1
+
+
+def _wav_bytes(seconds: float, rms: float = 0.13, sr: int = 32000) -> bytes:
+    import io as _io
+
+    import numpy as _np
+    import soundfile as _sf
+
+    n = int(sr * seconds)
+    t = _np.arange(n) / sr
+    data = (rms / 0.7) * _np.sin(2 * _np.pi * 440 * t)  # 正弦 RMS≈幅值/√2
+    buf = _io.BytesIO()
+    _sf.write(buf, data, sr, format="WAV")
+    return buf.getvalue()
+
+
+def test_wav_stats() -> None:
+    dur, rms = gptsovits._wav_stats(_wav_bytes(3.0, rms=0.13))
+    assert abs(dur - 3.0) < 0.05
+    assert 0.10 < rms < 0.16
+    assert gptsovits._wav_stats(b"not a wav") == (0.0, None)
+
+
+def test_infer_retry_on_silent_and_runaway(tmp_path, monkeypatch) -> None:
+    """静音塌缩/复读 runaway 都触发换 seed 重试；合法音频不重试。"""
+    captured = []
+    calls = {"n": 0}
+    replies = []  # 每次调用返回的 wav bytes
+
+    class _Resp:
+        def __init__(self, payload):
+            self._p = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self._p
+
+    def _fake_urlopen(req, timeout=None):
+        captured.append(json.loads(req.data.decode("utf-8")))
+        i = min(calls["n"], len(replies) - 1)
+        calls["n"] += 1
+        return _Resp(replies[i])
+
+    monkeypatch.setattr(gptsovits.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(gptsovits, "start_api", lambda *a, **k: True)
+    settings = {"root": str(tmp_path), "api_port": 9880}
+    logs = []
+    # 文本 27 字 → expect≈3s；第一次回 3.5s 静音（时长够但 RMS 0.01），
+    # 第二次回 20s 正常响度（runaway：3s×6=18s 上界），第三次合法 3.5s。
+    replies = [_wav_bytes(3.5, rms=0.01), _wav_bytes(20.0, rms=0.13),
+               _wav_bytes(3.5, rms=0.13)]
+    gptsovits.infer(settings, "exp", text="あ" * 27, ref_wav="r.wav",
+                    prompt_text="あ", seed=100, log_cb=logs.append)
+    assert calls["n"] == 3
+    assert captured[1]["seed"] == 101      # 固定 seed 递增
+    assert captured[2]["seed"] == 102
+    assert any("静音" in s for s in logs) and any("复读" in s for s in logs)
+    # 合法音频：只调一次；默认随机 seed 重试不产生非法负值
+    calls["n"] = 0
+    captured.clear()
+    replies.clear()
+    replies.append(_wav_bytes(3.5, rms=0.13))
+    gptsovits.infer(settings, "exp", text="あ" * 27, ref_wav="r.wav",
+                    prompt_text="あ")
+    assert calls["n"] == 1
+    assert captured[0]["seed"] == -1

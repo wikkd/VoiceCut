@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from pathlib import Path
@@ -173,13 +174,23 @@ def _infer_unreachable(exc: Exception) -> bool:
                                 "拒绝", "Failed to establish"))
 
 
+def _call_infer(fn, exp_, text, ref, prompt, lang, attempt: int = 0):
+    """调用 infer_fn：增强协议支持 ``attempt`` 关键字（固定 seed 的调用方据此
+    换 seed 重试）；旧 5 参协议（含多数测试替身）回落原样调用。"""
+    try:
+        return fn(exp_, text, ref, prompt, lang, attempt=attempt)
+    except TypeError:
+        return fn(exp_, text, ref, prompt, lang)
+
+
 def _default_infer(settings, exp, text, ref_wav, prompt_text, lang,
-                   weights: dict | None = None) -> bytes:
+                   weights: dict | None = None, *, attempt: int = 0) -> bytes:
     from app import gptsovits as gptsovits_mod
 
     return gptsovits_mod.infer(settings, exp, text=text, ref_wav=ref_wav,
                                prompt_text=prompt_text, text_lang=lang,
                                prompt_lang=lang, weights=weights,
+                               seed=-1 if attempt == 0 else attempt,
                                log_cb=lambda s: _log.info("%s", s))
 
 
@@ -271,12 +282,15 @@ def run_eval(settings, exp: str, *, workdir: str | Path, limit: int = 30,
                "tier": clip.get("tier")}
         try:
             # 截断重试：GPT 采样随机性会让感叹短句偶发「半句就停」（实测 25% 概率）。
-            # 合成时长 < 参考音频时长 60% 视为截断，最多重试 2 次。
+            # 合成时长 < 参考音频时长 60% 视为截断，最多重试 2 次。固定 seed 下
+            # GPT-SoVITS 采样是确定性的——同参数重试拿到一模一样的音频（实测
+            # md5 相同），所以重试必须换 seed（生产 infer 同源逻辑）。
             expect = clip.get("dur") or 0
             wav_bytes = None
             for attempt in range(3):
-                wav_bytes = infer_fn(str(exp), clip["text"], str(clip["wav"]),
-                                     clip["text"], clip["lang"])
+                wav_bytes = _call_infer(infer_fn, str(exp), clip["text"],
+                                        str(clip["wav"]), clip["text"],
+                                        clip["lang"], attempt=attempt)
                 synth_try = out_dir / f"eval_{i:02d}.wav"
                 synth_try.write_bytes(wav_bytes)
                 got = _wdur(synth_try) or 0
@@ -327,7 +341,7 @@ def run_eval(settings, exp: str, *, workdir: str | Path, limit: int = 30,
             "cer_med": round(cers[len(cers) // 2], 4),
             "truncated": len(cut),
         }
-    return {
+    summary = {
         "samples": len(lines),
         "cer": round(sum(r["cer"] for r in ok) / len(ok), 4) if ok else None,
         "cer_med": round(sorted(r["cer"] for r in ok)[len(ok) // 2], 4) if ok else None,
@@ -338,6 +352,12 @@ def run_eval(settings, exp: str, *, workdir: str | Path, limit: int = 30,
         "dir": str(out_dir),
         "weights": dict(weights) if weights else None,
     }
+    try:  # 逐句明细落盘：问题定位不用再对合成音频重跑 ASR
+        (out_dir / "detail.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    return summary
 
 
 def _looks_truncated(rec: dict) -> bool:

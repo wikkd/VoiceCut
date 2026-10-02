@@ -227,3 +227,91 @@ def test_run_eval_passes_weights_to_infer(tmp_path: Path, monkeypatch) -> None:
                         asr_fn=lambda p, lang: "", embed_fn=lambda p: None,
                         log=lambda s: None)
     assert seen and seen[0] == w
+
+
+# ── 截断重试换 seed / 明细落盘 ───────────────────────────────────
+
+
+def test_call_infer_dual_protocol() -> None:
+    """attempt 关键字：新协议（def (*a, attempt=0)）收到递增 attempt；
+    旧 5 参替身 TypeError 回落原样调用——既有测试/脚本不破坏。"""
+    seen = []
+
+    def _new(exp, text, ref, prompt, lang, attempt=0):
+        seen.append(("new", attempt))
+        return b"x"
+
+    def _old(exp, text, ref, prompt, lang):
+        seen.append(("old", None))
+        return b"y"
+
+    assert train_eval._call_infer(_new, "e", "t", "r", "p", "ja") == b"x"
+    assert train_eval._call_infer(_new, "e", "t", "r", "p", "ja",
+                                  attempt=2) == b"x"
+    assert train_eval._call_infer(_old, "e", "t", "r", "p", "ja") == b"y"
+    assert train_eval._call_infer(_old, "e", "t", "r", "p", "ja",
+                                  attempt=2) == b"y"
+    assert seen == [("new", 0), ("new", 2), ("old", None), ("old", None)]
+
+
+def test_run_eval_retries_truncated_with_new_attempt(tmp_path: Path) -> None:
+    """截断重试必须带递增 attempt（固定 seed 下同参数重试是确定性复读）：
+    attempt 0 合成过短 → attempt 1 重试成功，后续样本从 attempt 0 重新开始。"""
+    root = tmp_path / "gpt"
+    (root / "logs" / "exp4").mkdir(parents=True)
+    _mk_wav(root / "logs" / "exp4" / "v1.wav", 6.0)
+    _mk_wav(root / "logs" / "exp4" / "v2.wav", 6.0)
+    (root / "logs" / "exp4" / "val_list.txt").write_text(
+        f"{root}/logs/exp4/v1.wav|spk|ja|一。二。三。四。五。\n"
+        f"{root}/logs/exp4/v2.wav|spk|ja|六。七。八。九。十。\n", encoding="utf-8")
+
+    attempts = []
+
+    def _infer(exp, text, ref, prompt, lang, attempt=0):
+        attempts.append(attempt)
+        # attempt 0 返回极短 wav（<ref 6s 的 60%）触发重试，其余返回正常 4s
+        return _mk_wav_bytes(0.5 if attempt == 0 else 4.0)
+
+    summary = train_eval.run_eval(
+        {"root": str(root), "exp_root": "logs"}, "exp4", workdir=tmp_path,
+        infer_fn=_infer, asr_fn=lambda p, lang: "", embed_fn=lambda p: None,
+        log=lambda s: None)
+    assert summary is not None and summary["samples"] == 2
+    assert attempts == [0, 1, 0, 1]
+
+
+def _mk_wav_bytes(seconds: float) -> bytes:
+    import io as _io
+    import struct
+    import wave
+
+    buf = _io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        n = int(16000 * seconds)
+        w.writeframes(b"".join(
+            struct.pack("<h", int(3000 * ((i // 800 % 2) * 2 - 1)))
+            for i in range(n)))
+    return buf.getvalue()
+
+
+def test_run_eval_writes_detail_json(tmp_path: Path) -> None:
+    """逐句明细落盘 eval_<exp>_*/detail.json——问题定位不用重跑 ASR。"""
+    root = tmp_path / "gpt"
+    (root / "logs" / "exp5").mkdir(parents=True)
+    _mk_wav(root / "logs" / "exp5" / "v1.wav", 4.0)
+    (root / "logs" / "exp5" / "val_list.txt").write_text(
+        f"{root}/logs/exp5/v1.wav|spk|ja|一。二。三。\n", encoding="utf-8")
+    summary = train_eval.run_eval(
+        {"root": str(root), "exp_root": "logs"}, "exp5", workdir=tmp_path,
+        infer_fn=lambda *a, **k: _mk_wav_bytes(4.0),
+        asr_fn=lambda p, lang: "一。二。三。", embed_fn=lambda p: np.array([1.0, 0.0]),
+        log=lambda s: None)
+    assert summary is not None
+    detail = Path(summary["dir"]) / "detail.json"
+    assert detail.exists()
+    loaded = json.loads(detail.read_text(encoding="utf-8"))
+    assert loaded["samples"] == summary["samples"]
+    assert loaded["lines"][0]["hyp"] == "一。二。三。"

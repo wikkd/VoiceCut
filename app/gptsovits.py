@@ -839,15 +839,43 @@ def _expected_speech_s(text: str) -> float:
     return len(core) / 9.0 if core else 0.0
 
 
+def _wav_stats(wav_bytes: bytes) -> tuple[float, float | None]:
+    """合成 wav 的 (时长秒, RMS)；解析失败 → (0.0, None)。RMS 用于静音塌缩检测。"""
+    import io as _io
+
+    try:
+        import soundfile as _sf
+
+        with _sf.SoundFile(_io.BytesIO(wav_bytes)) as f:
+            data = f.read(dtype="float32")
+            dur = f.frames / f.samplerate if f.samplerate else 0.0
+        import numpy as _np
+
+        rms = (float(_np.sqrt(_np.mean(data.astype(_np.float64) ** 2)))
+               if data.size else 0.0)
+        return dur, rms
+    except Exception:  # noqa: BLE001
+        return 0.0, None
+
+
+def _retry_seed(seed: int, attempt: int) -> int:
+    """截断重试用的下一个 seed：非法值是历次 400 的根因——默认 -1（随机）
+    递减成 -2 会让 np.random.seed 抛「Seed must be between 0 and 2**32-1」。
+    规则：随机(-1)保持随机（每次天然不同）；固定 seed 递增取模 2**32，
+    永不越界且与已用值不同。"""
+    return seed if seed < 0 else (seed + attempt + 1) % 4294967296
+
+
 def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
           prompt_text: str, text_lang: str = "ja", prompt_lang: str = "ja",
           log_cb=None, weights: dict | None = None,
           seed: int = -1, temperature: float = 1.0,
           text_split_method: str = "cut5") -> bytes:
     """生产合成入口。带截断兜底：感叹短句等 GPT 提前停在评估里实测 ~15-25%，
-    用户试听/批量导出时同样会发生——合成时长低于文本预期下限的 80% 视为
-    截断，自动换 seed 重试最多 2 次（与 train_eval 的重试同源；时长仍不足
-    就按最后一次返回，不无限烧 GPU）。
+    用户试听/批量导出时同样会发生——合成时长低于文本预期下限的 80%、
+    静音塌缩（RMS<0.03）或复读 runaway（时长超预期 6 倍）都视为废品，
+    自动换 seed 重试最多 2 次（与 train_eval 的重试同源；重试后仍废就按
+    最后一次返回，不无限烧 GPU）。
     seed/temperature/text_split_method 可选注入（默认=历史行为），供
     参数扫描在固定采样噪声下做对照。"""
     start_api(settings, exp, log_cb=log_cb, weights=weights)
@@ -879,26 +907,22 @@ def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
             detail = exc.read().decode("utf-8", "replace")[:2000]
             raise RuntimeError(f"合成失败（HTTP {exc.code}）: {detail}") from exc
 
-    def _dur(wav_bytes: bytes) -> float:
-        import io as _io
-
-        try:
-            import soundfile as _sf
-
-            with _sf.SoundFile(_io.BytesIO(wav_bytes)) as f:
-                return f.frames / f.samplerate if f.samplerate else 0.0
-        except Exception:  # noqa: BLE001
-            return 0.0
-
     wav = _one(seed, temperature)
     if expect >= 2.0:  # <2s 的短句检测信噪比低，不兜底（评估路径有 ref 时长兜底）
         for attempt in range(2):
-            got = _dur(wav)
-            if got >= expect * 0.8:
+            dur, rms = _wav_stats(wav)
+            too_short = dur < expect * 0.8
+            # 静音塌缩：RMS 远低于正常语音（正常 ≥0.08，塌缩样本实测 0.007~0.014）
+            silent = rms is not None and dur >= expect * 0.8 and rms < 0.03
+            runaway = dur > expect * 6.0  # 采样循环复读：远超语速上限
+            if not (too_short or silent or runaway):
                 break
             if log_cb:
-                log_cb(f"疑似截断（{got:.1f}s < 预期 ≥{expect * 0.8:.1f}s），重试 {attempt + 1}/2")
-            wav = _one(seed - attempt - 1, temperature)
+                why = ("时长异常" if too_short else
+                       f"静音塌缩(rms={rms:.3f})" if silent else "疑似复读(runaway)")
+                log_cb(f"疑似{why}（{dur:.1f}s，预期 ≥{expect * 0.8:.1f}s），"
+                       f"重试 {attempt + 1}/2")
+            wav = _one(_retry_seed(seed, attempt), temperature)
     return wav
 
 # ── 导出/预处理指纹（断点防护：文本/源/list/版本任一变化 → 重导出） ──
