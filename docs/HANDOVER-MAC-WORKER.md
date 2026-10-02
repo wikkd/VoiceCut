@@ -603,3 +603,11 @@ Mac 应用(微信) --SOCKS5--> Windows vc_socks5.py --Windows进程亲自connect
 - PWR_LED+ 经 10kΩ 串阻进 GPIO27（INPUT_PULLDOWN）做「已开机」检测
 - BOM：一块 ESP32 + 两根杜邦线 + 一颗 10kΩ（可选再加一颗 1kΩ 串在 GPIO26）
 - 固件与接线：scripts/esp32_wake_0630/
+
+
+## 网络现状（2026-10-02 实测）
+
+- **连通性：OK**。Windows(192.168.137.1) ↔ Mac(192.168.137.243) 双向直达，TCP 22/8766、HTTP /health 均通，RTT 2-3ms。
+- **吞吐：劣化严重**。上传 0.1-0.2MB/s（历史 25.2MB/s 的 ~1/150），ping 丢包 16-50%。根因在无线链路本身：Mac 端 airport 报 Transmit Rate: 0、Windows 侧 WLAN(校园网 usywireless 802.11ax, 信号 82%) 同时承载 ICS 热点——两台机器是隔空直连，中间隔着人体/墙体/桌面摆放的变化都可能劣化。历史 25MB/s 是当时摆放环境下的实测，不是代码问题。
+- **对 OCR 分流的影响：可接受**。帧图经 640px 缩放后 ~220KB/帧，2500 帧 ≈ 550MB @0.15MB/s ≈ 60-90 分钟——但这发生在夜间链的空闲时段，且 TCP 保证不丢数据、Mac 端 sha 去重保证断点不重传。白天手动跑嫌慢可 `--no-remote` 全回本地（本机 RapidOCR 也就 20-40 分钟，会占 CPU）。
+- **建议（如果要恢复 25MB/s）**：插网线是最优解（Realtek 有线口空着；一根网线同时解决 WOL 诉求——见上文 ESP32 评估）；其次把 Mac 挪近 Windows 热点网卡。
