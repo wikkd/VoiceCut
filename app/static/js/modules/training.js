@@ -488,6 +488,13 @@ export function createTraining(ctx) {
         <select id="tf-ref">${refs.length ? refs.map((c, i) => `<option value="${i}">${esc(c.wav)}</option>`).join("") : '<option value="">（无导出片段）</option>'}</select>
       </label>
       <label>合成文本 <textarea id="tf-text" placeholder="输入要合成的文本…"></textarea></label>
+      <label>择优合成
+        <select id="tf-best-of-n" title="生成多个候选自动挑最好（CER+音质打分）；N 越大越慢">
+          <option value="1">关闭（单次）</option>
+          <option value="3">3 候选</option>
+          <option value="5">5 候选</option>
+        </select>
+      </label>
       <button id="btn-train-infer" class="btn primary" ${trained ? "" : "disabled"}>合成试听</button>
       <audio id="train-infer-audio" class="train-infer-audio" controls hidden></audio>
       <div class="infer-ref">${trained ? "" : "需要先训练出 GPT + SoVITS 权重才能试听"}</div>
@@ -529,8 +536,10 @@ export function createTraining(ctx) {
     const refs = (r.dataset && r.dataset.clips) || [];
     const refIdx = Number($("#tf-ref") ? $("#tf-ref").value : 0) || 0;
     const refClip = refs[refIdx] || null;
+    const bonSel = $("#tf-best-of-n");
+    const bestOfN = bonSel ? Number(bonSel.value) || 1 : 1;
     const btn = $("#btn-train-infer");
-    if (btn) { btn.disabled = true; btn.textContent = "合成中…（首次加载模型较慢）"; }
+    if (btn) { btn.disabled = true; btn.textContent = bestOfN > 1 ? `合成中…（${bestOfN} 候选择优）` : "合成中…（首次加载模型较慢）"; }
     try {
       const j = await api(`/api/training/roles/${r.id}/infer`, { method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -540,6 +549,7 @@ export function createTraining(ctx) {
           text,
           ref_name: refClip ? refClip.wav : null,
           language: $("#tf-language") ? $("#tf-language").value : "ja",
+          best_of_n: bestOfN,
         }) });
       const audio = $("#train-infer-audio");
       if (audio) { audio.src = j.audio_url; audio.hidden = false; audio.play().catch(() => {}); }

@@ -1257,10 +1257,18 @@ def api_training_infer(role_id: str) -> object:
             pass
 
     try:
-        wav = gptsovits_mod.infer(
-            settings, exp, text=text, ref_wav=str(ref_wav),
-            prompt_text=prompt_text, text_lang=lang, prompt_lang=lang,
-            log_cb=_log)
+        n = int(body.get("best_of_n") or 0)
+        if n > 1:
+            # Best-of-N 择优：多 seed 候选 + CER/DNSMOS 打分（对短句塌缩/近音崩坏）
+            wav = gptsovits_mod.infer_best_of_n(
+                settings, exp, text=text, ref_wav=str(ref_wav),
+                prompt_text=prompt_text, text_lang=lang, prompt_lang=lang,
+                log_cb=_log, n=n)
+        else:
+            wav = gptsovits_mod.infer(
+                settings, exp, text=text, ref_wav=str(ref_wav),
+                prompt_text=prompt_text, text_lang=lang, prompt_lang=lang,
+                log_cb=_log)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 500
     result_path = out_dir / f"infer_{exp}.wav"

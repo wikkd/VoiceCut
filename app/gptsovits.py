@@ -925,6 +925,105 @@ def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
             wav = _one(_retry_seed(seed, attempt), temperature)
     return wav
 
+
+def _score_candidate(wav_bytes: bytes, text: str, lang: str) -> tuple[float, str]:
+    """Best-of-N 候选打分（越低越好）：CER 为主（内容对不对）、DNSMOS 微调
+    （音质差距打平 CER 时作次序）。ASR/DNSMOS 任一不可用即跳过该项。
+    返回 (score, 摘要)；score=inf 表示合成废品（空/解析失败）。"""
+    import io as _io
+    from pathlib import Path as _Path
+
+    dur, rms = _wav_stats(wav_bytes)
+    if dur <= 0:
+        return float("inf"), "空音频"
+    score = 0.0
+    parts = []
+    try:
+        import tempfile as _tempfile
+
+        from app import train_eval as _te
+        from app.transcribe import transcribe_clips_full as _tcf
+
+        with _tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp = _Path(tf.name)
+        try:
+            hyps = _tcf(str(tmp), [(0.0, dur)], language=lang, model="large-v3")
+            hyp = hyps[0] if hyps else ""
+            c = _te.cer(text, hyp)
+            score += c * 100.0          # CER 0~1 → 主导项
+            parts.append(f"cer={c:.2f}")
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001  ASR 不可用：只按音质/时长兜底排序
+        parts.append("asr=skip")
+    try:
+        from app.train_eval import dnsmos_score as _dns
+        with _tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp2 = _Path(tf.name)
+        try:
+            m = _dns(tmp2)
+            if m is not None:
+                score += (5.0 - m) * 2.0    # MOS 5 最高 → 罚分 0~8，次序项
+                parts.append(f"mos={m:.2f}")
+        finally:
+            try:
+                tmp2.unlink()
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        parts.append("dns=skip")
+    if rms is not None and rms < 0.03:
+        score += 50.0                       # 静音塌缩一票重罚
+        parts.append("silent")
+    return score, " ".join(parts)
+
+
+def infer_best_of_n(settings: dict, exp: str, *, text: str, ref_wav: str,
+                    prompt_text: str, text_lang: str = "ja",
+                    prompt_lang: str = "ja", log_cb=None, weights: dict | None = None,
+                    seed: int = -1, n: int = 3, **kw) -> bytes:
+    """Best-of-N 择优合成：同一文本生成 n 个不同 seed 的候选，用 CER+DNSMOS
+    打分取最优。对付两类采样运气翻车——短句塌缩、近音崩坏（「餌」→「箸大佐」）。
+    n=1 或打分栈全不可用时退化为单次 infer（首个候选），行为与从前一致。
+    任何单候选合成失败只丢弃该候选，n 个全失败 → 抛最后一个异常。"""
+    log_cb = log_cb or (lambda s: None)
+    if n <= 1:
+        return infer(settings, exp, text=text, ref_wav=ref_wav,
+                     prompt_text=prompt_text, text_lang=text_lang,
+                     prompt_lang=prompt_lang, log_cb=log_cb, weights=weights,
+                     seed=seed, **kw)
+    import random as _random
+
+    base = seed if seed >= 0 else _random.randint(0, 2**32 - 1)
+    best: tuple[float, bytes, str] | None = None
+    last_exc: Exception | None = None
+    for i in range(n):
+        s = (base + i * 7919) % 4294967296   # 素数步长，跨候选不共振
+        try:
+            wav = infer(settings, exp, text=text, ref_wav=ref_wav,
+                        prompt_text=prompt_text, text_lang=text_lang,
+                        prompt_lang=prompt_lang, log_cb=log_cb,
+                        weights=weights, seed=s, **kw)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            log_cb(f"候选 {i + 1}/{n} 合成失败：{str(exc)[:120]}")
+            continue
+        score, why = _score_candidate(wav, text, text_lang)
+        log_cb(f"候选 {i + 1}/{n} seed={s} 得分 {score:.1f}（{why}）")
+        if best is None or score < best[0]:
+            best = (score, wav, why)
+        if score <= 0.01:                    # 满分候选没必要烧剩余次数
+            break
+    if best is None:
+        raise last_exc or RuntimeError("全部候选合成失败")
+    log_cb(f"择优完成（{best[2]}）")
+    return best[1]
+
 # ── 导出/预处理指纹（断点防护：文本/源/list/版本任一变化 → 重导出） ──
 _EXPORT_MARKER = ".vc_export_done.json"
 

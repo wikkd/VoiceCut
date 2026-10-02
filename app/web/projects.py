@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -1302,10 +1303,15 @@ def _auto_infer_sample(c, project_id: str, role: dict, exp: str, lang: str) -> d
     text = (cand[0][:48] if cand else "こんにちは。よろしくお願いします。")
     if tid:
         c.tasks.update(tid, message=f"生成试听音频：{role.get('name')}")
-    wav = gptsovits_mod.infer(
-        settings, exp, text=text, ref_wav=str(ref_wav),
-        prompt_text=prompt_text, text_lang=lang, prompt_lang=lang,
-        log_cb=lambda s: c.tasks.update(tid, message=(s or "")[:200]) if tid else None)
+    common = dict(text=text, ref_wav=str(ref_wav), prompt_text=prompt_text,
+                  text_lang=lang, prompt_lang=lang,
+                  log_cb=lambda s: c.tasks.update(tid, message=(s or "")[:200]) if tid else None)
+    n = int(os.environ.get("VC_BEST_OF_N") or 0)
+    if n > 1:
+        # Best-of-N 择优：多 seed 候选 + CER/DNSMOS 打分
+        wav = gptsovits_mod.infer_best_of_n(settings, exp, n=n, **common)
+    else:
+        wav = gptsovits_mod.infer(settings, exp, **common)
     out_dir = c.cfg.workdir / "training"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"infer_{gptsovits_mod.sanitize(exp)}.wav"

@@ -715,3 +715,70 @@ def test_infer_retry_on_silent_and_runaway(tmp_path, monkeypatch) -> None:
                     prompt_text="あ")
     assert calls["n"] == 1
     assert captured[0]["seed"] == -1
+
+
+# ── Best-of-N 择优合成 ──────────────────────────────────────────
+
+
+def test_infer_best_of_n_picks_lowest_score(tmp_path, monkeypatch) -> None:
+    """三个候选打分不同 → 采纳得分最低的；日志含各候选得分。"""
+    picked = []
+
+    def _fake_infer(settings, exp, *, text, ref_wav, prompt_text, seed=-1,
+                    log_cb=None, weights=None, **kw):
+        picked.append(seed)
+        # 7919 步长固定序列：第 1 候选带静音（罚 50）、第 2 正常（低分）、
+        # 第 3 内容全错（CER 罚 100）
+        if len(picked) == 1:
+            return _wav_bytes(3.5, rms=0.01)
+        if len(picked) == 2:
+            return _wav_bytes(3.5, rms=0.13)
+        return _wav_bytes(3.5, rms=0.13)
+
+    monkeypatch.setattr(gptsovits, "infer", _fake_infer)
+    scores = iter([(50.0, "silent"), (2.0, "cer=0.02"), (100.0, "cer=1.00")])
+    monkeypatch.setattr(gptsovits, "_score_candidate",
+                        lambda wb, t, lang: next(scores))
+    logs = []
+    wav = gptsovits.infer_best_of_n(
+        {"root": str(tmp_path)}, "exp", text="あ" * 27, ref_wav="r.wav",
+        prompt_text="あ", n=3, log_cb=logs.append)
+    assert len(picked) == 3
+    assert wav == _wav_bytes(3.5, rms=0.13)   # 第 2 候选的 bytes
+    assert any("候选 2/3" in s for s in logs)
+    assert any("择优" in s for s in logs)
+
+
+def test_infer_best_of_n_early_exit_and_degradation(tmp_path, monkeypatch) -> None:
+    """满分候选提前停（不烧剩余次数）；n=1 直接退化单次 infer。"""
+    picked = []
+
+    def _fake_infer(settings, exp, *, text, seed=-1, log_cb=None, **kw):
+        picked.append(seed)
+        return b"RIFF-ok"
+
+    monkeypatch.setattr(gptsovits, "infer", _fake_infer)
+    monkeypatch.setattr(gptsovits, "_score_candidate",
+                        lambda wb, t, lang: (0.0, "cer=0.00"))
+    wav = gptsovits.infer_best_of_n(
+        {"root": str(tmp_path)}, "exp", text="あ" * 27, ref_wav="r.wav",
+        prompt_text="あ", n=5)
+    assert len(picked) == 1 and wav == b"RIFF-ok"   # 满分即停
+    # n=1：不进择优路径
+    picked.clear()
+    gptsovits.infer_best_of_n(
+        {"root": str(tmp_path)}, "exp", text="あ", ref_wav="r.wav",
+        prompt_text="あ", n=1, seed=42)
+    assert picked == [42]
+
+
+def test_infer_best_of_n_all_fail_reraises(tmp_path, monkeypatch) -> None:
+    """全部候选失败 → 抛最后一个异常，不静音返回。"""
+    def _boom(*a, **k):
+        raise RuntimeError("合成失败（HTTP 500）: boom")
+
+    monkeypatch.setattr(gptsovits, "infer", _boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        gptsovits.infer_best_of_n(
+            {"root": str(tmp_path)}, "exp", text="あ" * 27, ref_wav="r.wav",
+            prompt_text="あ", n=2)
