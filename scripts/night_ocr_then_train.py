@@ -36,8 +36,11 @@ def log(msg: str) -> None:
     LOG.parent.mkdir(parents=True, exist_ok=True)
     line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
     print(line, flush=True)
-    with open(LOG, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass  # 日志被锁（另一实例持有）绝不能崩主链——stdout 仍在
 
 
 def api_ready(timeout_s: float = 900) -> bool:
