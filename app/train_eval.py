@@ -72,13 +72,12 @@ def pick_ref_for_text(segs, sources: dict, text: str) -> tuple:
 
     ``segs`` 是 DatasetSegment 列表（app.web.training._pick_ref_clip 同源），
     ``sources`` 是 {item_id: wav路径}。返回 (wav路径, prompt文本)。
-    无匹配候选时回落时长最贴近 4s 的片段（与旧行为一致）。"""
-    from app.audio_ops import wav_duration
-
+    候选一律限定 3~10s——GPT-SoVITS api 对 ref 硬性拒绝该范围外音频
+    （感叹 ref 常见 1~2s，必须守住下限）。无匹配候选时回落时长最贴近
+    4s 的合格片段。"""
     if not segs:
         raise RuntimeError("没有可用片段可作参考")
     candidates = [s for s in segs if "♪" not in (s.text or "")] or segs
-    # 预算时长（ref 侧没有 dur 字段就用 3~10s 中值 5s 近似分档）
     want_tier = tier_of(text, min(max(len(text or "") / 9.0, 1.0), 12.0))
     expect = len(text or "") / 9.0
 
@@ -86,13 +85,14 @@ def pick_ref_for_text(segs, sources: dict, text: str) -> tuple:
         d = float(s.end) - float(s.start)
         return d if d > 0 else 5.0
 
-    same = [s for s in candidates
-            if tier_of(s.text or "", _dur(s)) == want_tier
-            and 1.0 <= _dur(s) <= 12.0]
-    pool = same or [s for s in candidates if 1.0 <= _dur(s) <= 12.0] or candidates
+    qualified = [s for s in candidates if 3.0 <= _dur(s) <= 10.0] or candidates
+    same = [s for s in qualified
+            if tier_of(s.text or "", _dur(s)) == want_tier]
+    pool = same or qualified
 
     def _score(s) -> float:
-        pen = abs(_dur(s) - max(expect, 2.0))
+        # 落回不合格区间的候选（如全库都 <3s）按 3s 下限贴齐打分
+        pen = abs(min(max(_dur(s), 3.0), 10.0) - max(min(expect, 10.0), 3.0))
         if s.score is not None:
             pen += max(0.0, (85.0 - float(s.score))) * 0.1
         return pen

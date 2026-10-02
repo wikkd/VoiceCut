@@ -15,34 +15,45 @@ SOURCES = {"i1": "/a.wav", "i2": "/b.wav", "i3": "/c.wav"}
 
 
 def test_pick_ref_exclaim_matches_exclaim() -> None:
-    """合成感叹句 → 优先选同层（感叹）ref，而不是时长更贴近 4s 的叙述段。"""
+    """合成感叹句 → 优先选同层（感叹）ref，而不是时长更贴近 4s 的叙述段。
+    注意 tier_of 的感叹层上限是 4s，ref 须 ≤4s 且 3~10s 合格 → 3~4s 感叹段。"""
     segs = [
         _seg(0, 4.0, "普通の叙述文です。", "i1", score=95),   # 4s 叙述（旧逻辑必选）
-        _seg(10, 11.5, "うん！", "i2", score=88),            # 1.5s 感叹
+        _seg(10, 13.8, "本当に嬉しいの、ありがとう！", "i2", score=88),  # 3.8s 感叹
         _seg(20, 25.0, "长句です。" * 5, "i3", score=90),    # 5s 长句
     ]
     wav, prompt = train_eval.pick_ref_for_text(segs, SOURCES, "やった！")
-    assert wav == "/b.wav" and prompt == "うん！"
+    assert wav == "/b.wav" and prompt == "本当に嬉しいの、ありがとう！"
 
 
 def test_pick_ref_long_matches_long() -> None:
     """合成长句 → 优先长 ref。"""
     segs = [
         _seg(0, 4.0, "普通の叙述文です。", "i1", score=95),
-        _seg(10, 11.5, "うん！", "i2", score=88),
+        _seg(10, 14.5, "本当に嬉しいの！ありがとう！", "i2", score=88),
         _seg(20, 25.0, "长句です。" * 5, "i3", score=90),
     ]
     wav, _ = train_eval.pick_ref_for_text(segs, SOURCES, "あ" * 90 + "。")
     assert wav == "/c.wav"
 
 
+def test_pick_ref_never_picks_out_of_api_range() -> None:
+    """ref 硬约束 3~10s（api 拒收范围外）：1.5s 感叹段绝不能被选中。"""
+    segs = [
+        _seg(0, 4.0, "普通の叙述文です。", "i1", score=95),
+        _seg(10, 11.5, "うん！", "i2", score=99),   # 感叹但 1.5s——不合格
+        _seg(20, 25.0, "长句です。" * 5, "i3", score=90),
+    ]
+    wav, _ = train_eval.pick_ref_for_text(segs, SOURCES, "やった！")
+    assert wav != "/b.wav"   # 即使它是唯一感叹段、分最高
+
+
 def test_pick_ref_falls_back_when_tier_empty() -> None:
-    """无同层候选 → 回落时长贴近预期的段落；空文本不炸。"""
+    """无同层候选 → 回落合格片段；空文本不炸。"""
     segs = [_seg(0, 4.0, "普通の叙述文です。", "i1", score=95)]
     wav, prompt = train_eval.pick_ref_for_text(segs, SOURCES, "うん！")
-    assert wav == "/i1.wav".replace("/i1", "/a").replace("a.wav", "a.wav") or wav == "/a.wav"
+    assert wav == "/a.wav"
     assert prompt == "普通の叙述文です。"
-    # 空台词回落旧逻辑不抛
     wav2, _ = train_eval.pick_ref_for_text(segs, SOURCES, "")
     assert wav2 == "/a.wav"
 
@@ -50,8 +61,8 @@ def test_pick_ref_falls_back_when_tier_empty() -> None:
 def test_pick_ref_prefers_high_score_same_tier() -> None:
     """同层多条时清晰度分高的胜出。"""
     segs = [
-        _seg(0, 1.6, "うん！", "i1", score=70),
-        _seg(10, 11.6, "うん！", "i2", score=95),
+        _seg(0, 4.0, "本当に嬉しいの！ありがとう！", "i1", score=70),
+        _seg(10, 14.0, "本当に嬉しいの！ありがとう！", "i2", score=95),
     ]
     wav, _ = train_eval.pick_ref_for_text(segs, SOURCES, "やった！")
     assert wav == "/b.wav"
