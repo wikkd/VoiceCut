@@ -42,6 +42,7 @@ docs/HANDOVER-MAC-WORKER.md §4.3。只应在 Mac 上运行（仓库根 scp 到
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -83,6 +84,7 @@ LANE_MAX = {
     "separate": max(1, int(os.environ.get("VC_WORKER_SEPARATE_MAX", "1"))),
     "speakers": max(1, int(os.environ.get("VC_WORKER_SPEAKERS_MAX", "1"))),
     "preprocess": max(1, int(os.environ.get("VC_WORKER_PREPROCESS_MAX", "1"))),
+    "ocr": max(1, int(os.environ.get("VC_WORKER_OCR_MAX", "2"))),
 }
 
 app = Flask("vc_mac_worker")
@@ -415,6 +417,42 @@ def _run_preprocess(job_id: str, wavs: list[Path], params: dict) -> dict:
 
 
 _RUNNERS["preprocess"] = _run_preprocess
+
+
+def _run_ocr(job_id: str, wavs: list[Path], params: dict) -> dict:
+    """OCR 分流道：Windows 抽好的帧图（<sha>.png）→ Mac RapidOCR 推理 → 行文本回传。
+
+    输入 params：{"frames": [{"file": "<sha>", "t": 秒}]}；
+    产物 out/ocr_result.json：{"frames": [{"file","t","lines":[...]}]}——
+    行文本按帧原样返回，时间归行合并由 Windows 侧做（与本地 ocr_window 语义对齐）。
+    RapidOCR(onnxruntime CPU)：OCR 推理是这条链里唯一吃 CPU 的环节，抽帧留 Windows。
+    """
+    from rapidocr_onnxruntime import RapidOCR  # 延迟导入：未部署时 job 报错即回落
+
+    by_sha = {p.stem: p for p in wavs}
+    engine = RapidOCR()
+    out_dir = _job_dir(job_id) / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames = params.get("frames") or []
+    frames_out = []
+    for i, fr in enumerate(frames):
+        png = by_sha.get(str(fr.get("file") or ""))
+        if png is None:
+            frames_out.append({"file": fr.get("file"), "t": fr.get("t"),
+                               "lines": [], "error": "missing input"})
+            continue
+        result, _elapse = engine(str(png))
+        lines = [str(r[1]) for r in (result or []) if len(r) > 1 and r[1]]
+        frames_out.append({"file": fr.get("file"), "t": fr.get("t"), "lines": lines})
+        if i % 25 == 0:
+            _set_job(job_id, progress=0.02 + 0.96 * i / max(1, len(frames)),
+                     message=f"OCR {i}/{len(frames)}")
+    (out_dir / "ocr_result.json").write_text(
+        json.dumps({"frames": frames_out}, ensure_ascii=False), encoding="utf-8")
+    return {"files": ["ocr_result.json"], "n_frames": len(frames_out)}
+
+
+_RUNNERS["ocr"] = _run_ocr
 
 
 def _execute(job_id: str, kind: str, wavs: list[Path], params: dict) -> None:

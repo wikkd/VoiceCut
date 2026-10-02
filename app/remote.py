@@ -736,6 +736,76 @@ def try_preprocess(settings: dict, exp: str, *, steps=("2", "3"),
         return None
 
 
+def route_ocr(n_frames: int) -> "RemoteClient | None":
+    """ocr 远程优先：开关 + 健康 + 道空闲。OCR 无模型版本耦合（RapidOCR 自带模型），
+    不设指纹门；帧图走 sha 去重，重跑同素材近乎零上传。"""
+    if not enabled() or _env_int("VC_REMOTE_OCR", 1) != 1:
+        return None
+    c = _client()
+    h = c.health()
+    if not h:
+        return None
+    lane = (h.get("lanes") or {}).get("ocr")
+    if not lane:
+        return None  # worker 未升级到带 ocr 道
+    if lane.get("busy", 0) + lane.get("pending", 0) >= lane.get("max", 2):
+        return None
+    return c
+
+
+def try_ocr(frames: list[dict], workdir: Path, *, progress=None,
+            cancelled=None, log=None) -> dict | None:
+    """经 Mac 跑批量帧 OCR。frames: [{"png": 路径, "t": 秒}]。
+
+    产物 ocr_result.json 落 workdir/llm_fix/tmp/；返回 {"frames": [...]} 或
+    None（任何失败 → 调用方本地 RapidOCR 兜底）。分批提交（每批 200 帧），
+    单批失败回落本地全部重跑——与 try_separate 的「不留半成品」语义一致。
+    """
+    progress = progress or (lambda p, m="": None)
+    c = route_ocr(len(frames))
+    if c is None:
+        return None
+    import tempfile
+    t0 = time.time()
+    BATCH = 200
+    try:
+        import json as _json
+        all_frames: list[dict] = []
+        for b0 in range(0, len(frames), BATCH):
+            batch = frames[b0:b0 + BATCH]
+            inputs: list[str] = []
+            fr_params: list[dict] = []
+            for i, fr in enumerate(batch):
+                sha = c.push_file(fr["png"])
+                inputs.append(sha)
+                fr_params.append({"file": sha, "t": fr.get("t")})
+                progress(0.4 * (b0 + i + 1) / len(frames),
+                         f"上传帧 {b0 + i + 1}/{len(frames)}")
+            if cancelled and cancelled():
+                raise TaskCancelled()
+            job = c.submit("ocr", {"frames": fr_params}, inputs)
+            state = _wait_job(c, job, progress, cancelled,
+                              base=0.4, span=0.55, what="Mac OCR")
+            fd, tmp = tempfile.mkstemp(suffix=".json", dir=str(workdir))
+            os.close(fd)
+            try:
+                c.fetch_file(job, "ocr_result.json", Path(tmp))
+                part = _json.loads(Path(tmp).read_text(encoding="utf-8"))
+                all_frames.extend(part.get("frames") or [])
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+        elapsed = time.time() - t0
+        _log.info("ocr ← Mac 完成（%.1fs, %d 帧）", elapsed, len(all_frames))
+        progress(1.0, "OCR 完成（Mac 分流）")
+        return {"frames": all_frames, "device": "remote:mac",
+                "elapsed": round(elapsed, 1)}
+    except TaskCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001  本地兜底
+        _log.warning("ocr 远程失败，回落本地: %s", exc)
+        return None
+
+
 def _wait_job(c: RemoteClient, job_id: str, progress, cancelled,
               *, base: float, span: float, what: str) -> dict:
     """轮询到终态；进度映射进 [base, base+span]；取消 → DELETE + TaskCancelled。"""

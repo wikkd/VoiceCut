@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 import urllib.error
@@ -591,3 +592,67 @@ def test_preprocess_worker_error_falls_back(worker_server, remote_on,
     assert remote_mod.try_preprocess(settings, "e1") is None
     assert not (root / "logs" / "e1" / ".vc_remote_unpack").exists()
     assert not (root / "logs" / "e1" / "4-cnhubert").exists()
+
+
+# ── OCR 分流道 ──
+
+
+def _fake_ocr_runner(job_id, wavs, params):
+    """假 OCR runner：按帧读 PNG 返回行文本（走真 HTTP + 真协议）。"""
+    out = worker_mac._job_dir(job_id) / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    by_sha = {p.stem: p for p in wavs}
+    frames = []
+    for fr in params.get("frames") or []:
+        png = by_sha.get(str(fr.get("file") or ""))
+        lines = ["帧内容" ] if png is not None else []
+        frames.append({"file": fr.get("file"), "t": fr.get("t"),
+                       "lines": lines, "png_size": png.stat().st_size if png else 0})
+    (out / "ocr_result.json").write_text(
+        json.dumps({"frames": frames}, ensure_ascii=False), encoding="utf-8")
+    return {"files": ["ocr_result.json"], "n_frames": len(frames)}
+
+
+def test_ocr_full_cycle(worker_server, remote_on, monkeypatch, tmp_path):
+    """帧上传（sha 去重）→ ocr job → 产物回传：全链真协议。"""
+    monkeypatch.setattr(remote_mod, "_CLIENT", worker_server)
+    monkeypatch.setattr(worker_mac, "_RUNNERS",
+                        {**worker_mac._RUNNERS, "ocr": _fake_ocr_runner})
+    pngs = []
+    for i in range(3):
+        p = tmp_path / f"f{i}.png"
+        p.write_bytes(b"PNG" + str(i).encode())
+        pngs.append({"png": str(p), "t": 1.0 + i})
+    res = remote_mod.try_ocr(pngs, tmp_path)
+    assert res is not None and res["device"] == "remote:mac"
+    assert len(res["frames"]) == 3
+    assert all(f["lines"] == ["帧内容"] for f in res["frames"])
+
+
+def test_ocr_switch_off(worker_server, remote_on, monkeypatch):
+    """VC_REMOTE_OCR=0 → None（一键关闭）。"""
+    monkeypatch.setattr(remote_mod, "_CLIENT", worker_server)
+    monkeypatch.setenv("VC_REMOTE_OCR", "0")
+    assert remote_mod.route_ocr(5) is None
+
+
+def test_ocr_lane_missing_refused(worker_server, remote_on, monkeypatch):
+    """worker 未升级（health 无 ocr 道）→ None 回落本地。"""
+    monkeypatch.setattr(remote_mod, "_CLIENT", worker_server)
+    monkeypatch.setattr(worker_mac, "LANE_MAX",
+                        {k: v for k, v in worker_mac.LANE_MAX.items() if k != "ocr"})
+    assert remote_mod.route_ocr(5) is None
+
+
+def test_ocr_worker_error_falls_back(worker_server, remote_on, monkeypatch, tmp_path):
+    """runner 异常 → None（调用方本地 RapidOCR 兜底）。"""
+    monkeypatch.setattr(remote_mod, "_CLIENT", worker_server)
+
+    def _boom(job_id, wavs, params):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(worker_mac, "_RUNNERS",
+                        {**worker_mac._RUNNERS, "ocr": _boom})
+    p = tmp_path / "f.png"
+    p.write_bytes(b"PNG")
+    assert remote_mod.try_ocr([{"png": str(p), "t": 0.5}], tmp_path) is None

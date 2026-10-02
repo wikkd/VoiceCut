@@ -544,3 +544,62 @@ Mac 应用(微信) --SOCKS5--> Windows vc_socks5.py --Windows进程亲自connect
   （音频压不动）、加认证加密（内网两端皆本机、pf 已隔离）。
 - 测试：tests/test_remote.py（复用/断线重连/404/逃生门）+
   tests/test_prewarm.py（候选/门控/缓存/收手），共 11 例。
+
+---
+
+## ESP32 断电开机方案评估（2026-10-01）
+
+硬件事实：
+- 主板：ASUS PRIME B650M-R（AMI BIOS 3263），ATX +5VSB 待机供电
+- 有线网卡：Realtek 2.5GbE（PCIe，已在 wake_armed 列表）——但当前没插网线（媒体已断开）
+- WiFi：TP-LINK **USB** 适配器（USB 网卡 S5 WOL 不可靠）
+- ESP32：经 CP2102 USB 转串口连机（当前设备未上电/未枚举出 COM 口）
+- Windows：快速启动开启（点「关机」实际是休眠态）；BIOS 有 ErP 开关（默认决定 S5 期间 USB/网卡是否带电）
+
+结论：**ESP32 用数据线插机箱 USB 口做「断电后来电唤醒」不可行**——断电期间它自己也断电，
+来电后 Windows 已经被 BIOS「来电自启」拉起来了，ESP32 没有任何可做的时机。
+
+可行的两条路（按推荐排序）：
+
+1. **ESP32 独立供电 + 接主板开机跳线（PWR_BTN）**（真正的「ESP32 做唤醒」）
+   - ESP32 用手机充电头/充电宝独立供电（不接机箱 USB）
+   - GPIO 输出 → 光耦/小继电器 → 并联主板面板跳线针的 PWR_BTN 两针
+   - 主板电池旁 F_PANEL 针位，与机箱按钮并联即可（点按 100ms 脉冲）
+   - ESP32 连宿舍 WiFi，NTP 到 06:30 拉低脉冲 → 效果等于人按电源键
+   - 兼容一切状态（S5/断电/掉驱动），最可靠
+   - 注意：校园网严禁 NAT（既有红线），ESP32 只出站连 WiFi 不做任何转发
+
+2. **不用 ESP32，走 WOL**（零接线，但要插网线）
+   - Realtek 有线网卡已武装唤醒；需：①机箱插网线 ②BIOS 开「Power On by PCI-E/PCI」+
+     ErP 关闭（ErP 开启时 S5 网卡不带电，WOL 必失效）③Windows 关快速启动
+     （HiberbootEnabled=1 → 0，否则「关机」是休眠混合态，行为不定）
+   - 魔术包从任一局域网设备发（Mac/手机都能发）
+
+当晚定时链不受影响：睡眠/休眠用已注册的 VoiceCut_Wake_0630；断电真 S5 走 BIOS 来电自启 + vc_boot.cmd。
+
+### 修正（用户指正）：ESP32 关机后有电
+
+用户确认 ESP32 所在 USB 口在关机（S5）后主板仍供电（+5VSB；ASUS 默认 ErP=Disabled）。
+那么「断电→来电→S5 关机过夜」场景里 ESP32 全程存活，方案升级为：
+
+**最终方案：ESP32（USB 口取电，常供电）+ GPIO 定时脉冲拉 PWR_BTN**
+- 供电：机箱 USB 口（+5VSB），无需独立电源
+- 触发：一个 GPIO（如 GPIO26）→ 1kΩ 电阻 → 光耦（PC817）→ 集电极/发射极并联主板
+  F_PANEL 的 PWR_BTN± 两针（与机箱按钮并联，方向无关）
+- 固件行为：NTP 对时 → 每天检查到 06:30 → 拉低 150ms 脉冲（等效按电源键）→
+  之后每小时看一眼（WiFi 掉线也有 RTC 兜底：ESP32 内部 RTC 醒来再补一次判定）
+- 防呆：只「按一下」，长按=强切；Windows 侧已有看门狗，不会出现按了没反应要连按的情况
+- 若宿舍断电重启：BIOS 来电自启先拉起机器 → ESP32 到点再脉冲一次也无害（开机状态下
+  PWR_BTN 脉冲=软关机！必须防：固件需先用 WiFi ping 通 Windows 或探测「系统已在跑」再决定是否脉冲——
+  简化规则：**仅当 ESP32 从上电起持续看到「主板未开机」状态才脉冲**。探测方法：把光耦输出并联
+  PWR_BTN 之外，再接一根线到 PWR_LED+/+5VSB：PWR_LED 有电=已开机，跳过脉冲。）
+
+固件模板（Arduino 框架）与接线图见 scripts/esp32_wake_0630/（后续补）。
+
+### 最终定稿（单板版）：不需要光耦/继电器/第二块板
+
+- GPIO26 用 **OUTPUT_OPEN_DRAIN** 直驱 PWR_BTN（回路本身是 3.3VSB 上拉的干接点，
+  开漏拉低=等效按下；上电默认高阻=不按，GPIO26 非 strapping 引脚无误触发风险）
+- PWR_LED+ 经 10kΩ 串阻进 GPIO27（INPUT_PULLDOWN）做「已开机」检测
+- BOM：一块 ESP32 + 两根杜邦线 + 一颗 10kΩ（可选再加一颗 1kΩ 串在 GPIO26）
+- 固件与接线：scripts/esp32_wake_0630/
