@@ -740,16 +740,47 @@ def stop_api() -> None:
     _api_sig = None
 
 
+def _kill_port_owner(settings: dict, *, port: int | None = None) -> None:
+    """杀掉占用推理端口的外部进程（跨进程遗留 api）。
+
+    场景：训练/评估任务被杀后其 api_v2 子进程常驻 9880；后续任何进程
+    start_api 时绑不上端口，而健康检查只看「9880 通」——把别的权重的旧
+    api 当成了自己刚起的，整轮评估全评到同一模型（2026-10-02 实锤）。
+    只在「9880 有监听且不属于本进程 _api_proc」时杀。
+    """
+    port = port or int(settings.get("api_port") or 9880)
+    if _api_proc is not None and _api_proc.poll() is None:
+        return  # 本进程自己占着，由 stop_api 管
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True,
+                             text=True, encoding="gbk", errors="replace",
+                             timeout=15).stdout
+    except Exception:  # noqa: BLE001
+        return
+    pids = set()
+    for ln in out.splitlines():
+        if f":{port} " in ln and "LISTENING" in ln.upper():
+            parts = ln.split()
+            if parts and parts[-1].isdigit() and int(parts[-1]) != os.getpid():
+                pids.add(int(parts[-1]))
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                           capture_output=True, timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def start_api(settings: dict, exp: str, *, log_cb=None, weights: dict | None = None) -> bool:
     global _api_proc, _api_sig
-    root = require_root(settings)
-    # sig 带权重指纹：自动选版对每档 ckpt/pth 逐个评估时，换档必须真重启
+    root = require_root(settings)    # sig 带权重指纹：自动选版对每档 ckpt/pth 逐个评估时，换档必须真重启
     # 推理服务（只按 exp 签名会让第二档复用第一档的模型，全档评出同一结果）。
     sig = exp + (f"|{weights['gpt']}|{weights['sovits']}"
                  if weights else "")
     if api_running(settings) and _api_sig == sig:
         return True
     stop_api()
+    _kill_port_owner(settings, port=None)  # 先清跨进程遗留：别的进程占着 9880 时新 api 绑不上
     log_cb = log_cb or (lambda s: None)
     yaml = write_tts_infer(settings, exp, weights=weights)
     port = int(settings.get("api_port") or 9880)
