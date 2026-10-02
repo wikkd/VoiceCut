@@ -65,16 +65,27 @@ def cosine(a, b) -> float:
     return float(np.dot(a, b) / (na * nb))
 
 
-def pick_ref_for_text(segs, sources: dict, text: str) -> tuple:
+def pick_ref_for_text(segs, sources: dict, text: str, *,
+                      ref_dir: "str | Path | None" = None) -> tuple:
     """按合成文本特征挑参考音频：同 tier 优先（感叹句配感叹 ref、长句配长
     ref——情绪与韵律的匹配直接抬声纹相似度），同层内按「时长贴近文本预期
     + 高清晰度分」排序。
 
     ``segs`` 是 DatasetSegment 列表（app.web.training._pick_ref_clip 同源），
-    ``sources`` 是 {item_id: wav路径}。返回 (wav路径, prompt文本)。
-    候选一律限定 3~10s——GPT-SoVITS api 对 ref 硬性拒绝该范围外音频
-    （感叹 ref 常见 1~2s，必须守住下限）。无匹配候选时回落时长最贴近
-    4s 的合格片段。"""
+    ``sources`` 是 {item_id: wav路径}（素材级整条 wav）。
+    返回 (ref wav 路径, prompt文本)。
+
+    **ref 是按片段 start/end 从素材切出的 3~10s wav**——GPT-SoVITS api 对
+    ref_audio_path 指向的整条文件硬性校验 3~10s（librosa.load 后按采样数拒绝），
+    整条素材（动辄十几分钟）或 1~2s 感叹段都会 400。切出文件缓存在
+    ``ref_dir``（默认 workdir/training/ref_cache），按 (素材,起点,终点) 寻址
+    复用。候选先按片段时长筛 3~10s（api 硬约束，感叹 ref 常见 1~2s 必须拦住）；
+    无合格候选时放宽到全库最近 3s 的片段再切。"""
+    from pathlib import Path as _Path
+
+    import numpy as _np
+    import soundfile as _sf
+
     if not segs:
         raise RuntimeError("没有可用片段可作参考")
     candidates = [s for s in segs if "♪" not in (s.text or "")] or segs
@@ -85,20 +96,38 @@ def pick_ref_for_text(segs, sources: dict, text: str) -> tuple:
         d = float(s.end) - float(s.start)
         return d if d > 0 else 5.0
 
-    qualified = [s for s in candidates if 3.0 <= _dur(s) <= 10.0] or candidates
-    same = [s for s in qualified
-            if tier_of(s.text or "", _dur(s)) == want_tier]
-    pool = same or qualified
+    qualified = [s for s in candidates if 3.0 <= _dur(s) <= 10.0]
+    if qualified:
+        same = [s for s in qualified if tier_of(s.text or "", _dur(s)) == want_tier]
+        pool = same or qualified
+    else:
+        pool = [min(candidates, key=lambda s: abs(_dur(s) - 3.0))]  # 全不合格→最近 3s
 
     def _score(s) -> float:
-        # 落回不合格区间的候选（如全库都 <3s）按 3s 下限贴齐打分
         pen = abs(min(max(_dur(s), 3.0), 10.0) - max(min(expect, 10.0), 3.0))
         if s.score is not None:
             pen += max(0.0, (85.0 - float(s.score))) * 0.1
         return pen
 
     best = min(pool, key=_score)
-    return sources[best.item_id], best.text
+    src_wav = sources[best.item_id]
+
+    # 切出片段 ref（缓存复用：同一 (素材,起,止) 只切一次）
+    cache = _Path(ref_dir) if ref_dir else _Path("workdir") / "training" / "ref_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    t0, t1 = float(best.start), float(best.end)
+    ref_path = cache / f"ref_{best.item_id}_{t0:.2f}_{t1:.2f}.wav"
+    if not ref_path.exists():
+        import soundfile as _sf_probe
+
+        sr = _sf_probe.info(str(src_wav)).samplerate
+        data, sr = _sf.read(str(src_wav), dtype="float32",
+                            start=int(t0 * sr),
+                            frames=max(1, int((t1 - t0) * sr)))
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        _sf.write(str(ref_path), data, sr, subtype="PCM_16")
+    return str(ref_path), best.text
 
 
 def tier_of(text: str, dur: float, names: "list[str] | None" = None) -> str:
