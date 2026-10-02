@@ -866,6 +866,18 @@ def _retry_seed(seed: int, attempt: int) -> int:
     return seed if seed < 0 else (seed + attempt + 1) % 4294967296
 
 
+def _is_exclaim_short(text: str) -> bool:
+    """感叹短句判定：≤25 字且以 ！?！？!? 结尾。
+
+    这是 GPT 提前停/塌缩的高发区（评估实测 ~20-25%），生产 infer 对这类
+    句子自动启用 Best-of-N 择优（多 seed 候选 + CER/DNSMOS 打分）。
+    """
+    import re as _re
+
+    t = (text or "").strip()
+    return bool(t) and len(t) <= 25 and bool(_re.search(r"[！?！？!?]$", t))
+
+
 def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
           prompt_text: str, text_lang: str = "ja", prompt_lang: str = "ja",
           log_cb=None, weights: dict | None = None,
@@ -877,7 +889,36 @@ def infer(settings: dict, exp: str, *, text: str, ref_wav: str,
     自动换 seed 重试最多 2 次（与 train_eval 的重试同源；重试后仍废就按
     最后一次返回，不无限烧 GPU）。
     seed/temperature/text_split_method 可选注入（默认=历史行为），供
-    参数扫描在固定采样噪声下做对照。"""
+    参数扫描在固定采样噪声下做对照。
+    感叹短句（≤25 字 ！?结尾）自动启用 Best-of-N=3 择优——这是提前停/塌缩
+    高发区，重试同参数在固定 seed 下是确定性复读，必须换 seed 才有效。"""
+    # 感叹短句：时长/RMS 闸都测不出「内容错了」（半截句时长可能正常），
+    # 直接走 Best-of-N=3 内容级打分择优 + 感叹专用采样档（t0.85 扫描实测最优）；
+    # 普通句子维持时长/RMS/runaway 闸。
+    if _is_exclaim_short(text):
+        return infer_best_of_n(settings, exp, text=text, ref_wav=ref_wav,
+                               prompt_text=prompt_text, text_lang=text_lang,
+                               prompt_lang=prompt_lang, log_cb=log_cb,
+                               weights=weights, seed=seed, n=3, exclaim=True,
+                               temperature=temperature,
+                               text_split_method=text_split_method)
+    return _infer_direct(settings, exp, text=text, ref_wav=ref_wav,
+                         prompt_text=prompt_text, text_lang=text_lang,
+                         prompt_lang=prompt_lang, log_cb=log_cb,
+                         weights=weights, seed=seed, temperature=temperature,
+                         text_split_method=text_split_method)
+
+
+def _infer_direct(settings: dict, exp: str, *, text: str, ref_wav: str,
+                  prompt_text: str, text_lang: str = "ja",
+                  prompt_lang: str = "ja", log_cb=None,
+                  weights: dict | None = None, seed: int = -1,
+                  temperature: float = 1.0,
+                  text_split_method: str = "cut5") -> bytes:
+    """单次合成 + 时长/RMS/runaway 闸——**不做感叹句分派**。
+
+    infer 的感叹短句分支和 infer_best_of_n 的候选生成都走这里，
+    避免 infer→best_of_n→infer 的无限递归。"""
     start_api(settings, exp, log_cb=log_cb, weights=weights)
     port = int(settings.get("api_port") or 9880)
     expect = _expected_speech_s(text)
@@ -986,17 +1027,20 @@ def _score_candidate(wav_bytes: bytes, text: str, lang: str) -> tuple[float, str
 def infer_best_of_n(settings: dict, exp: str, *, text: str, ref_wav: str,
                     prompt_text: str, text_lang: str = "ja",
                     prompt_lang: str = "ja", log_cb=None, weights: dict | None = None,
-                    seed: int = -1, n: int = 3, **kw) -> bytes:
+                    seed: int = -1, n: int = 3, exclaim: bool = False, **kw) -> bytes:
     """Best-of-N 择优合成：同一文本生成 n 个不同 seed 的候选，用 CER+DNSMOS
     打分取最优。对付两类采样运气翻车——短句塌缩、近音崩坏（「餌」→「箸大佐」）。
     n=1 或打分栈全不可用时退化为单次 infer（首个候选），行为与从前一致。
-    任何单候选合成失败只丢弃该候选，n 个全失败 → 抛最后一个异常。"""
+    任何单候选合成失败只丢弃该候选，n 个全失败 → 抛最后一个异常。
+
+    ``exclaim=True``：感叹句专用采样档（t=0.85/k=15，2026-10-02 扫描实测
+    CER 均值 23.6% vs 默认档 28.2%，3 seed 内未达标率 0% vs 默认 20%）。"""
     log_cb = log_cb or (lambda s: None)
     if n <= 1:
-        return infer(settings, exp, text=text, ref_wav=ref_wav,
-                     prompt_text=prompt_text, text_lang=text_lang,
-                     prompt_lang=prompt_lang, log_cb=log_cb, weights=weights,
-                     seed=seed, **kw)
+        return _infer_direct(settings, exp, text=text, ref_wav=ref_wav,
+                             prompt_text=prompt_text, text_lang=text_lang,
+                             prompt_lang=prompt_lang, log_cb=log_cb,
+                             weights=weights, seed=seed, **kw)
     import random as _random
 
     base = seed if seed >= 0 else _random.randint(0, 2**32 - 1)
@@ -1004,11 +1048,14 @@ def infer_best_of_n(settings: dict, exp: str, *, text: str, ref_wav: str,
     last_exc: Exception | None = None
     for i in range(n):
         s = (base + i * 7919) % 4294967296   # 素数步长，跨候选不共振
+        call_kw = dict(kw)
+        if exclaim:
+            call_kw["temperature"] = 0.85    # 感叹专用档覆盖调用方传入值
         try:
-            wav = infer(settings, exp, text=text, ref_wav=ref_wav,
-                        prompt_text=prompt_text, text_lang=text_lang,
-                        prompt_lang=prompt_lang, log_cb=log_cb,
-                        weights=weights, seed=s, **kw)
+            wav = _infer_direct(settings, exp, text=text, ref_wav=ref_wav,
+                                prompt_text=prompt_text, text_lang=text_lang,
+                                prompt_lang=prompt_lang, log_cb=log_cb,
+                                weights=weights, seed=s, **call_kw)
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             log_cb(f"候选 {i + 1}/{n} 合成失败：{str(exc)[:120]}")

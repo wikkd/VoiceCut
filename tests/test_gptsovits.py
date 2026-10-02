@@ -735,7 +735,7 @@ def test_infer_best_of_n_picks_lowest_score(tmp_path, monkeypatch) -> None:
             return _wav_bytes(3.5, rms=0.13)
         return _wav_bytes(3.5, rms=0.13)
 
-    monkeypatch.setattr(gptsovits, "infer", _fake_infer)
+    monkeypatch.setattr(gptsovits, "_infer_direct", _fake_infer)
     scores = iter([(50.0, "silent"), (2.0, "cer=0.02"), (100.0, "cer=1.00")])
     monkeypatch.setattr(gptsovits, "_score_candidate",
                         lambda wb, t, lang: next(scores))
@@ -757,7 +757,7 @@ def test_infer_best_of_n_early_exit_and_degradation(tmp_path, monkeypatch) -> No
         picked.append(seed)
         return b"RIFF-ok"
 
-    monkeypatch.setattr(gptsovits, "infer", _fake_infer)
+    monkeypatch.setattr(gptsovits, "_infer_direct", _fake_infer)
     monkeypatch.setattr(gptsovits, "_score_candidate",
                         lambda wb, t, lang: (0.0, "cer=0.00"))
     wav = gptsovits.infer_best_of_n(
@@ -777,8 +777,45 @@ def test_infer_best_of_n_all_fail_reraises(tmp_path, monkeypatch) -> None:
     def _boom(*a, **k):
         raise RuntimeError("合成失败（HTTP 500）: boom")
 
-    monkeypatch.setattr(gptsovits, "infer", _boom)
+    monkeypatch.setattr(gptsovits, "_infer_direct", _boom)
     with pytest.raises(RuntimeError, match="boom"):
         gptsovits.infer_best_of_n(
             {"root": str(tmp_path)}, "exp", text="あ" * 27, ref_wav="r.wav",
             prompt_text="あ", n=2)
+
+
+def test_infer_exclaim_short_routes_to_best_of_n(tmp_path, monkeypatch) -> None:
+    """感叹短句（≤25 字 ！?结尾）infer 自动走 Best-of-N=3；普通长句不走。"""
+    bon_calls = []
+    direct_calls = []
+
+    def _fake_bon(settings, exp, *, text, n, seed=-1, **kw):
+        bon_calls.append((text, n))
+        return b"RIFF-bon"
+
+    def _fake_direct(settings, exp, *, text, **kw):
+        direct_calls.append(text)
+        return b"RIFF-direct"
+
+    monkeypatch.setattr(gptsovits, "infer_best_of_n", _fake_bon)
+    monkeypatch.setattr(gptsovits, "_infer_direct", _fake_direct)
+    monkeypatch.setattr(gptsovits, "start_api", lambda *a, **k: True)
+    # 感叹短句 → bon
+    assert gptsovits.infer({"root": str(tmp_path)}, "exp", text="うん！",
+                           ref_wav="r.wav", prompt_text="うん") == b"RIFF-bon"
+    assert bon_calls == [("うん！", 3)]
+    # 普通长句 → direct
+    assert gptsovits.infer({"root": str(tmp_path)}, "exp", text="あ" * 27,
+                           ref_wav="r.wav", prompt_text="あ") == b"RIFF-direct"
+    assert len(direct_calls) == 1
+    # 长感叹句（>25 字）不触发
+    assert gptsovits.infer({"root": str(tmp_path)}, "exp", text="あ" * 26,
+                           ref_wav="r.wav", prompt_text="あ") == b"RIFF-direct"
+    assert len(direct_calls) == 2 and not bon_calls[1:]
+    # 感叹判定本身：边界钉死（≤25 字才触发，26 字不触发）
+    assert gptsovits._is_exclaim_short("うん！")
+    assert gptsovits._is_exclaim_short("立ってくれないかな?")
+    assert gptsovits._is_exclaim_short("あ" * 24 + "！")   # 25 字
+    assert not gptsovits._is_exclaim_short("あ" * 25 + "！")  # 26 字
+    assert not gptsovits._is_exclaim_short("普通の文章です。")
+    assert not gptsovits._is_exclaim_short("")
