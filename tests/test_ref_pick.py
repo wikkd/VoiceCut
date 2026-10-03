@@ -120,3 +120,18 @@ def test_loudnorm_passthrough_on_error(monkeypatch) -> None:
     monkeypatch.setattr(sp, "run", _boom)
     data = b"RIFF-fake"
     assert gptsovits.loudnorm_wav(data) == data
+
+
+def test_pick_ref_zh_text_uses_chinese_rate(tmp_path) -> None:
+    """中文合成文本按 6 字/秒估时长：50 字 ≈ 8.3s → long 层，选中 9s 中文长句段。
+    若沿用日文 9 字/秒（≈5.6s → normal 层）会错选 4s 叙述段。"""
+    sources = {k: _mk_src(tmp_path, k) for k in ("i1", "i2", "i3")}
+    segs = [
+        _seg(0, 4.0, "普通の叙述文です。", "i1", score=95),
+        _seg(10, 13.8, "本当に嬉しいの、ありがとう！", "i2", score=88),
+        _seg(20, 29.0, "这是很长的中文叙述文本，" * 3, "i3", score=90),  # 9s 中文长句
+    ]
+    wav, prompt = train_eval.pick_ref_for_text(segs, sources, "今" * 50,
+                                               ref_dir=tmp_path / "rc")
+    assert wav.endswith("ref_i3_20.00_29.00.wav")
+    assert prompt == "这是很长的中文叙述文本，" * 3

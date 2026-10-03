@@ -828,15 +828,18 @@ def start_api(settings: dict, exp: str, *, log_cb=None, weights: dict | None = N
 
 
 def _expected_speech_s(text: str) -> float:
-    """文本预期发声时长下限（秒）：按日文快语速 9 字/秒估算。
+    """文本预期发声时长下限（秒）：按快语速估算——日文 9 字/秒、中文 6 字/秒。
 
-    只用于截断检测的保守下限——真实语速 6~7 字/秒，9 字/秒算出的时长
-    更短，保证正常合成不被误判、只有真截断（半句就停）才触发重试。
-    """
+    只用于截断检测的下限——真实语速更慢（日 6~7 / 中 4~5 字/秒），快语速
+    估算 × 0.8 的阈值正好卡在「真截断（半句就停）」之下、正常合成之上。
+    中文若沿用日文 9 字/秒，阈值 0.089s/字连半截句都拦不住，故按文本判语种
+    （判别规则见 train_eval.chars_per_sec：假名=日文，无假名有汉字=中文）。"""
     import re as _re
 
+    from app.train_eval import chars_per_sec
+
     core = _re.sub(r"[\s、。！？!?…「」『』（()），,．.：:；;]+", "", text or "")
-    return len(core) / 9.0 if core else 0.0
+    return len(core) / chars_per_sec(text) if core else 0.0
 
 
 def _wav_stats(wav_bytes: bytes) -> tuple[float, float | None]:

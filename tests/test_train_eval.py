@@ -315,3 +315,15 @@ def test_run_eval_writes_detail_json(tmp_path: Path) -> None:
     loaded = json.loads(detail.read_text(encoding="utf-8"))
     assert loaded["samples"] == summary["samples"]
     assert loaded["lines"][0]["hyp"] == "一。二。三。"
+
+
+def test_chars_per_sec_language_aware() -> None:
+    """跨语前置：语速假设按文本判语种——假名=日文 9 字/秒，
+    无假名有汉字=中文 6 字/秒（日文汉字与中文汉字同区间，假名才是判别特征）。"""
+    from app.train_eval import chars_per_sec
+
+    assert chars_per_sec("こんにちは、世界。") == 9.0        # 有假名 → 日文
+    assert chars_per_sec("今天天气真好，一起去公园吧！") == 6.0  # 无假名有汉字 → 中文
+    assert chars_per_sec("マドカ says 你好") == 9.0          # 假名优先于汉字
+    assert chars_per_sec("Hello, world!") == 9.0            # 拉丁沿用日文假设
+    assert chars_per_sec("") == 9.0

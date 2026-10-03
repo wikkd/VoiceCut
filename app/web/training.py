@@ -59,6 +59,36 @@ def ctx():
     return current_app.extensions["vc_ctx"]
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _infer_weights(c, exp: str) -> "dict | None":
+    """推理默认权重：weight_registry 登记的 best 优先（评估选出的推荐版），
+    未登记/文件缺失时回落 discover_weights（mtime 最新轮）。
+
+    此前默认一律走 mtime 最新=最后一轮——试听/批量实际用的是过拟合末轮
+    （v3-final 实锤：默认拿到 e8/e20 而非登记 best g4v15），与
+    「正式版=登记 best」的认知不符。registry 路径可为相对仓库根的相对路径。"""
+    try:
+        from app.db import get_best_weight, get_conn
+
+        conn = get_conn(c.cfg.workdir)
+        picks = {}
+        for kind in ("gpt", "sovits"):
+            row = get_best_weight(conn, exp, kind)
+            if not row:
+                return None
+            p = Path(row["path"])
+            if not p.is_absolute():
+                p = _REPO_ROOT / p
+            if not p.exists():
+                return None
+            picks[kind] = str(p)
+        return picks
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @bp.get("/api/training/config")
 def api_training_config_get() -> object:
     return jsonify({"settings": gptsovits_mod.load_settings(ctx().cfg.workdir)})
@@ -1231,6 +1261,12 @@ def api_training_infer(role_id: str) -> object:
     if not text:
         return jsonify({"error": "合成文本为空"}), 400
     lang = gptsovits_mod.lang_map(body.get("language") or settings.get("language") or "ja")
+    # 跨语解缠：素材（ref 音频与其提示文本）全部为日语 → prompt_lang 恒 ja；
+    # text_lang 是合成文本语言（zh 时模型跨语输出）。未传 text_lang 时与
+    # 历史行为完全一致（两者同值）。若未来引入非日语 ref 素材，这里需改为
+    # 按所选片段的 language 传。
+    text_lang = gptsovits_mod.lang_map(str(body["text_lang"])) if body.get("text_lang") else lang
+    prompt_lang = "ja" if body.get("text_lang") else lang
     ref_wav = None
     prompt_text = ""
     ref_name = body.get("ref_name")
@@ -1262,17 +1298,23 @@ def api_training_infer(role_id: str) -> object:
 
     try:
         n = int(body.get("best_of_n") or 0)
+        weights = _infer_weights(c, exp)
+        if weights:
+            _log(f"推理权重：登记 best（{Path(weights['gpt']).name} / "
+                 f"{Path(weights['sovits']).name}）")
+        else:
+            _log("推理权重：未登记 best，回落最新轮（discover_weights）")
         if n > 1:
             # Best-of-N 择优：多 seed 候选 + CER/DNSMOS 打分（对短句塌缩/近音崩坏）
             wav = gptsovits_mod.infer_best_of_n(
                 settings, exp, text=text, ref_wav=str(ref_wav),
-                prompt_text=prompt_text, text_lang=lang, prompt_lang=lang,
-                log_cb=_log, n=n)
+                prompt_text=prompt_text, text_lang=text_lang, prompt_lang=prompt_lang,
+                log_cb=_log, n=n, weights=weights)
         else:
             wav = gptsovits_mod.infer(
                 settings, exp, text=text, ref_wav=str(ref_wav),
-                prompt_text=prompt_text, text_lang=lang, prompt_lang=lang,
-                log_cb=_log)
+                prompt_text=prompt_text, text_lang=text_lang, prompt_lang=prompt_lang,
+                log_cb=_log, weights=weights)
         if body.get("loudnorm", True):
             wav = gptsovits_mod.loudnorm_wav(wav)
     except Exception as exc:  # noqa: BLE001
@@ -1319,7 +1361,8 @@ def api_training_batch_infer(role_id: str) -> object:
     tid = c.tasks.submit(_batch_infer_worker, c, project_id, role_id, role,
                          exp, texts,
                          {"best_of_n": int(body.get("best_of_n") or 3),
-                          "loudnorm": bool(body.get("loudnorm", True))},
+                          "loudnorm": bool(body.get("loudnorm", True)),
+                          "text_lang": body.get("text_lang")},
                          gpu=True, kind="tts")
     return jsonify({"task_id": tid, "count": len(texts), "exp": exp})
 
@@ -1329,11 +1372,16 @@ def _batch_infer_worker(c, project_id: str, role_id: str, role: dict,
     tid = c.tasks.current_task_id()
     settings = gptsovits_mod.load_settings(c.cfg.workdir)
     lang = gptsovits_mod.lang_map(settings.get("language") or "ja")
+    # 跨语解缠（与 api_training_infer 同规则）：素材全日语 → prompt_lang 恒 ja；
+    # opts.text_lang 为合成文本语言，未传时保持历史行为（与 lang 同值）。
+    text_lang = gptsovits_mod.lang_map(str(opts["text_lang"])) if opts.get("text_lang") else lang
+    prompt_lang = "ja" if opts.get("text_lang") else lang
     excluded = set(role.get("train_exclude") or [])
     segs, sources = _ref_sources(c, project_id, role_id, excluded)
     out_dir = c.cfg.workdir / "training" / f"batch_{gptsovits_mod.sanitize(exp)}_{int(time.time())}"
     out_dir.mkdir(parents=True, exist_ok=True)
     n_bon = max(1, int(opts.get("best_of_n") or 3))
+    weights = _infer_weights(c, exp)
     lines = []
     for i, text in enumerate(texts, 1):
         if tid:
@@ -1342,8 +1390,8 @@ def _batch_infer_worker(c, project_id: str, role_id: str, role: dict,
         try:
             ref_wav, prompt_text = _pick_ref_clip(segs, sources, text=text)
             common = dict(text=text, ref_wav=str(ref_wav),
-                          prompt_text=prompt_text, text_lang=lang,
-                          prompt_lang=lang)
+                          prompt_text=prompt_text, text_lang=text_lang,
+                          prompt_lang=prompt_lang, weights=weights)
             if n_bon > 1:
                 wav = gptsovits_mod.infer_best_of_n(settings, exp, n=n_bon, **common)
             else:
@@ -1359,7 +1407,11 @@ def _batch_infer_worker(c, project_id: str, role_id: str, role: dict,
     # manifest + zip
     ok = [l for l in lines if l["ok"]]
     (out_dir / "manifest.json").write_text(
-        json.dumps({"exp": exp, "role": role.get("name"), "lines": lines},
+        json.dumps({"exp": exp, "role": role.get("name"), "lines": lines,
+                    "weights": ({"gpt": Path(weights["gpt"]).name,
+                                 "sovits": Path(weights["sovits"]).name,
+                                 "source": "registry_best"} if weights
+                                else {"source": "latest_discover"})},
                    ensure_ascii=False, indent=1), encoding="utf-8")
     zip_path = out_dir / "batch.zip"
     import zipfile

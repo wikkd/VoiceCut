@@ -488,6 +488,13 @@ export function createTraining(ctx) {
         <select id="tf-ref">${refs.length ? refs.map((c, i) => `<option value="${i}">${esc(c.wav)}</option>`).join("") : '<option value="">（无导出片段）</option>'}</select>
       </label>
       <label>合成文本 <textarea id="tf-text" placeholder="输入要合成的文本…"></textarea></label>
+      <label>合成语言
+        <select id="tf-infer-language" title="合成文本的语言；参考音频与提示文本保持日语原文（跨语合成，中文输出会带日语腔）">
+          <option value="ja">ja（日语）</option>
+          <option value="zh">zh（中文·跨语）</option>
+          <option value="en">en（英语·跨语）</option>
+        </select>
+      </label>
       <label>择优合成
         <select id="tf-best-of-n" title="生成多个候选自动挑最好（CER+音质打分）；N 越大越慢">
           <option value="1">关闭（单次）</option>
@@ -500,6 +507,13 @@ export function createTraining(ctx) {
       <div class="infer-ref">${trained ? "" : "需要先训练出 GPT + SoVITS 权重才能试听"}</div>
       <details class="batch-infer-panel" ${trained ? "" : "disabled"}>
         <summary>批量合成（配音导出）</summary>
+        <label>合成语言
+          <select id="tf-batch-language" title="合成文本的语言；参考音频与提示文本保持日语原文（跨语合成，中文输出会带日语腔）">
+            <option value="ja">ja（日语）</option>
+            <option value="zh">zh（中文·跨语）</option>
+            <option value="en">en（英语·跨语）</option>
+          </select>
+        </label>
         <label>台词列表 <textarea id="tf-batch-texts" rows="6" placeholder="每行一句，最多 200 句"></textarea></label>
         <button id="btn-batch-infer" class="btn">开始批量合成</button>
         <div id="batch-infer-status" class="infer-ref"></div>
@@ -529,6 +543,7 @@ export function createTraining(ctx) {
         body: JSON.stringify({
           project_id: state.currentProject ? state.currentProject.id : null,
           exp_name: r.exp, texts,
+          text_lang: ($("#tf-batch-language") || {}).value || "ja",
         }) });
       // 轮询任务
       const tid = j.task_id;
@@ -603,6 +618,7 @@ export function createTraining(ctx) {
           text,
           ref_name: refClip ? refClip.wav : null,
           language: $("#tf-language") ? $("#tf-language").value : "ja",
+          text_lang: ($("#tf-infer-language") || {}).value || "ja",
           best_of_n: bestOfN,
         }) });
       const audio = $("#train-infer-audio");

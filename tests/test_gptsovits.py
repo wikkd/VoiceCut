@@ -819,3 +819,11 @@ def test_infer_exclaim_short_routes_to_best_of_n(tmp_path, monkeypatch) -> None:
     assert not gptsovits._is_exclaim_short("あ" * 25 + "！")  # 26 字
     assert not gptsovits._is_exclaim_short("普通の文章です。")
     assert not gptsovits._is_exclaim_short("")
+
+
+def test_expected_speech_s_language_aware() -> None:
+    """中文按 6 字/秒估预期时长（30 字 → 5s）；日文维持 9 字/秒（27 字 → 3s）。
+    9 字/秒用在中文上阈值低到 0.089s/字，半截句都能通过截断闸。"""
+    assert gptsovits._expected_speech_s("あ" * 27) == pytest.approx(3.0)
+    assert gptsovits._expected_speech_s("今" * 30) == pytest.approx(5.0)
+    assert gptsovits._expected_speech_s("") == 0.0

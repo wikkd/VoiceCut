@@ -33,6 +33,25 @@ _PUNCT_RE = re.compile(
 _EXCLAIM_RE = re.compile(r"[！?！？]{1,2}$")
 _NAME_RE = None  # 由 caller 按角色名集合构造（避免本模块依赖 DB）
 
+# 日文判别特征是假名——日文汉字与中文汉字同在 CJK 表意区间，用汉字区分不了
+_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
+_HAN_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+
+
+def chars_per_sec(text: str) -> float:
+    """按文本内容取语速假设（字/秒）：日文 9（快语速），中文 6。
+
+    中文若沿用日文 9 字/秒，截断闸阈值会低到 0.09s/字——半截句都能通过。
+    判别依据：含假名 → 日文；无假名但有汉字 → 中文；其余（拉丁等）沿用
+    日文假设，保持保守方向不变。
+    """
+    t = text or ""
+    if _KANA_RE.search(t):
+        return 9.0
+    if _HAN_RE.search(t):
+        return 6.0
+    return 9.0
+
 
 def cer(ref: str, hyp: str) -> float:
     """字符级编辑距离 / 参考长度（NFKC 归一 + 去标点空白后）。
@@ -89,8 +108,9 @@ def pick_ref_for_text(segs, sources: dict, text: str, *,
     if not segs:
         raise RuntimeError("没有可用片段可作参考")
     candidates = [s for s in segs if "♪" not in (s.text or "")] or segs
-    want_tier = tier_of(text, min(max(len(text or "") / 9.0, 1.0), 12.0))
-    expect = len(text or "") / 9.0
+    cps = chars_per_sec(text)
+    want_tier = tier_of(text, min(max(len(text or "") / cps, 1.0), 12.0))
+    expect = len(text or "") / cps
 
     def _dur(s) -> float:
         d = float(s.end) - float(s.start)
