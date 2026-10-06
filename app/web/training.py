@@ -14,6 +14,7 @@ from flask import Blueprint, current_app, jsonify, request, send_from_directory
 from app import db as db_mod
 from app import denoise as denoise_mod
 from app import gptsovits as gptsovits_mod
+from app import indextts as indextts_mod
 from app import project as project_mod
 from app import remote as remote_mod
 from app import separate as separate_mod
@@ -62,13 +63,33 @@ def ctx():
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _infer_weights(c, exp: str) -> "dict | None":
-    """推理默认权重：weight_registry 登记的 best 优先（评估选出的推荐版），
-    未登记/文件缺失时回落 discover_weights（mtime 最新轮）。
+def _auto_line_lang(text: str, fallback: str) -> str:
+    """混合批量逐句语言判定：无假名有汉字→zh；有假名→ja；其余（拉丁等）
+    回落 batch 级 text_lang。与 train_eval.chars_per_sec 同判别特征。"""
+    import re as _re
 
-    此前默认一律走 mtime 最新=最后一轮——试听/批量实际用的是过拟合末轮
-    （v3-final 实锤：默认拿到 e8/e20 而非登记 best g4v15），与
-    「正式版=登记 best」的认知不符。registry 路径可为相对仓库根的相对路径。"""
+    t = text or ""
+    has_kana = bool(_re.search(r"[\u3040-\u30ff\u31f0-\u31ff]", t))
+    has_han = bool(_re.search(r"[\u3400-\u9fff\uf900-\ufaff]", t))
+    if has_han and not has_kana:
+        return "zh"
+    if has_kana:
+        return "ja"
+    return fallback
+
+
+def _resolve_engine(engine, text_lang: str) -> str:
+    """引擎分派：auto 按合成文本语言（中文→IndexTTS 母语韵律，日/英→GPT-SoVITS
+    本尊音色）；显式 gptsovits/indextts 直接用。indextts 未部署时报错而非静默回落。"""
+    engine = (engine or "auto").lower()
+    if engine == "auto":
+        engine = "indextts" if text_lang == "zh" else "gptsovits"
+    if engine == "indextts" and not indextts_mod.settings_ready({}):
+        raise RuntimeError("IndexTTS 未部署（index-tts/ 缺失），请选「仅 GPT-SoVITS」或完成部署")
+    return engine
+
+
+def _infer_weights(c, exp: str) -> "dict | None":
     try:
         from app.db import get_best_weight, get_conn
 
@@ -907,6 +928,7 @@ def _training_worker(c, project_id: str, role: dict, stages: dict, opts: dict) -
     _ch = next((x for x in _pool["characters"] if x["id"] == role_id), None)
     excluded = set((_ch or {}).get("train_exclude") or [])
     gptsovits_mod.stop_api()  # 释放显存给训练
+    indextts_mod.stop_server()  # IndexTTS 常驻 ~6-7GB，同样必须让位
     exp = opts.get("exp_name") or c.role_exp(settings, role)
     lang = gptsovits_mod.lang_map(opts.get("language") or settings.get("language") or "ja")
     log_dir = c.cfg.workdir / "training"
@@ -1298,23 +1320,30 @@ def api_training_infer(role_id: str) -> object:
 
     try:
         n = int(body.get("best_of_n") or 0)
-        weights = _infer_weights(c, exp)
-        if weights:
-            _log(f"推理权重：登记 best（{Path(weights['gpt']).name} / "
-                 f"{Path(weights['sovits']).name}）")
+        engine = _resolve_engine(body.get("engine"), text_lang)
+        _log(f"引擎：{engine}（text_lang={text_lang}）")
+        if engine == "indextts":
+            # 混合策略中文引擎：母语级韵律；无 seed/BoN 机制，ref 不需要提示文本
+            wav = indextts_mod.infer(settings, text=text, ref_wav=str(ref_wav),
+                                     lang=text_lang, log_cb=_log)
         else:
-            _log("推理权重：未登记 best，回落最新轮（discover_weights）")
-        if n > 1:
-            # Best-of-N 择优：多 seed 候选 + CER/DNSMOS 打分（对短句塌缩/近音崩坏）
-            wav = gptsovits_mod.infer_best_of_n(
-                settings, exp, text=text, ref_wav=str(ref_wav),
-                prompt_text=prompt_text, text_lang=text_lang, prompt_lang=prompt_lang,
-                log_cb=_log, n=n, weights=weights)
-        else:
-            wav = gptsovits_mod.infer(
-                settings, exp, text=text, ref_wav=str(ref_wav),
-                prompt_text=prompt_text, text_lang=text_lang, prompt_lang=prompt_lang,
-                log_cb=_log, weights=weights)
+            weights = _infer_weights(c, exp)
+            if weights:
+                _log(f"推理权重：登记 best（{Path(weights['gpt']).name} / "
+                     f"{Path(weights['sovits']).name}）")
+            else:
+                _log("推理权重：未登记 best，回落最新轮（discover_weights）")
+            if n > 1:
+                # Best-of-N 择优：多 seed 候选 + CER/DNSMOS 打分（对短句塌缩/近音崩坏）
+                wav = gptsovits_mod.infer_best_of_n(
+                    settings, exp, text=text, ref_wav=str(ref_wav),
+                    prompt_text=prompt_text, text_lang=text_lang, prompt_lang=prompt_lang,
+                    log_cb=_log, n=n, weights=weights)
+            else:
+                wav = gptsovits_mod.infer(
+                    settings, exp, text=text, ref_wav=str(ref_wav),
+                    prompt_text=prompt_text, text_lang=text_lang, prompt_lang=prompt_lang,
+                    log_cb=_log, weights=weights)
         if body.get("loudnorm", True):
             wav = gptsovits_mod.loudnorm_wav(wav)
     except Exception as exc:  # noqa: BLE001
@@ -1362,7 +1391,8 @@ def api_training_batch_infer(role_id: str) -> object:
                          exp, texts,
                          {"best_of_n": int(body.get("best_of_n") or 3),
                           "loudnorm": bool(body.get("loudnorm", True)),
-                          "text_lang": body.get("text_lang")},
+                          "text_lang": body.get("text_lang"),
+                          "engine": body.get("engine")},
                          gpu=True, kind="tts")
     return jsonify({"task_id": tid, "count": len(texts), "exp": exp})
 
@@ -1389,25 +1419,43 @@ def _batch_infer_worker(c, project_id: str, role_id: str, role: dict,
                            progress=i / (len(texts) + 1))
         try:
             ref_wav, prompt_text = _pick_ref_clip(segs, sources, text=text)
-            common = dict(text=text, ref_wav=str(ref_wav),
-                          prompt_text=prompt_text, text_lang=text_lang,
-                          prompt_lang=prompt_lang, weights=weights)
-            if n_bon > 1:
-                wav = gptsovits_mod.infer_best_of_n(settings, exp, n=n_bon, **common)
+            # 混合批量逐句分派：auto 按每句文本语言判引擎（batch 级 text_lang
+            # 只能表达一种语言，混排台词必须逐句判）；显式 engine 整批统一。
+            engine_opt = (opts.get("engine") or "auto").lower()
+            if engine_opt == "auto":
+                line_lang = _auto_line_lang(text, text_lang)
             else:
-                wav = gptsovits.infer(settings, exp, **common)
+                line_lang = text_lang
+            engine = _resolve_engine(engine_opt, line_lang)
+            if engine == "indextts":
+                # 混合策略：中文句走 IndexTTS（母语韵律）；BoN 不适用（无 seed）
+                wav = indextts_mod.infer(settings, text=text, ref_wav=str(ref_wav),
+                                         lang=line_lang)
+            else:
+                common = dict(text=text, ref_wav=str(ref_wav),
+                              prompt_text=prompt_text, text_lang=line_lang,
+                              prompt_lang=prompt_lang, weights=weights)
+                if n_bon > 1:
+                    wav = gptsovits_mod.infer_best_of_n(settings, exp, n=n_bon, **common)
+                else:
+                    wav = gptsovits.infer(settings, exp, **common)
             if opts.get("loudnorm", True):
                 wav = gptsovits_mod.loudnorm_wav(wav)
             name = f"{i:03d}.wav"
             (out_dir / name).write_bytes(wav)
-            lines.append({"index": i, "text": text, "file": name, "ok": True})
+            lines.append({"index": i, "text": text, "file": name, "ok": True,
+                          "engine": engine})
         except Exception as exc:  # noqa: BLE001
             lines.append({"index": i, "text": text, "ok": False,
                           "error": str(exc)[:160]})
     # manifest + zip
     ok = [l for l in lines if l["ok"]]
+    engines = {}
+    for l in ok:
+        engines[l.get("engine", "gptsovits")] = engines.get(l.get("engine", "gptsovits"), 0) + 1
     (out_dir / "manifest.json").write_text(
         json.dumps({"exp": exp, "role": role.get("name"), "lines": lines,
+                    "engines": engines,
                     "weights": ({"gpt": Path(weights["gpt"]).name,
                                  "sovits": Path(weights["sovits"]).name,
                                  "source": "registry_best"} if weights

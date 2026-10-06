@@ -43,6 +43,9 @@ def default_root() -> Path:
 
 def default_settings(root: str | Path | None = None) -> dict:
     root = Path(root) if root else default_root()
+    from app.indextts import DEFAULT_PORT, DEFAULT_ROOT, detect_python as ix_detect
+
+    ix_root = DEFAULT_ROOT if (Path(DEFAULT_ROOT) / "indextts").exists() else ""
     return {
         "root": str(root),
         "python": detect_python(root),
@@ -53,6 +56,9 @@ def default_settings(root: str | Path | None = None) -> dict:
         "epochs_s1": None,
         "epochs_s2": None,
         "val_ratio": 0.0,
+        "indextts_root": ix_root,
+        "indextts_python": ix_detect(ix_root) if ix_root else "",
+        "indextts_port": DEFAULT_PORT,
     }
 
 
@@ -92,7 +98,8 @@ def save_settings(workdir: str | Path, data: dict) -> dict:
     merged = load_settings(workdir)
     for k in ("root", "python", "exp_root", "api_port", "version",
               "language", "epochs_s1", "epochs_s2", "val_ratio", "batch_s2",
-              "min_score", "hq_model", "webui_port", "llm"):
+              "min_score", "hq_model", "webui_port", "llm",
+              "indextts_root", "indextts_python", "indextts_port"):
         if k in data and data[k] is not None:
             merged[k] = data[k]
     p.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")

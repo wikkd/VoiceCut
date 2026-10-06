@@ -475,6 +475,8 @@ export function createTraining(ctx) {
         </select>
       </label>
       <label>exp 名（可选覆盖） <input id="tf-exp" type="text" value="" placeholder="${r ? esc(r.exp) : ""}"></label>
+      <label>IndexTTS 根目录 <input id="tf-ix-root" type="text" value="${esc(s.indextts_root || "")}" title="IndexTTS-2.5 仓库（混合策略中文引擎）；留空=自动探测 index-tts/"></label>
+      <label>IndexTTS 解释器 <input id="tf-ix-python" type="text" value="${esc(s.indextts_python || "")}" title="index-tts 专属 venv 的 python（py3.11 + torch cu128）；留空=自动探测"></label>
       <button id="btn-train-save-cfg" class="btn">保存配置</button>
     `;
     const saveBtn = $("#btn-train-save-cfg");
@@ -495,6 +497,13 @@ export function createTraining(ctx) {
           <option value="en">en（英语·跨语）</option>
         </select>
       </label>
+      <label>合成引擎
+        <select id="tf-infer-engine" title="自动=中文走 IndexTTS-2.5（母语级韵律）、日/英走 GPT-SoVITS（本尊音色）">
+          <option value="auto">自动（中文 IndexTTS·日/英 GPT-SoVITS）</option>
+          <option value="gptsovits">仅 GPT-SoVITS</option>
+          <option value="indextts">仅 IndexTTS-2.5</option>
+        </select>
+      </label>
       <label>择优合成
         <select id="tf-best-of-n" title="生成多个候选自动挑最好（CER+音质打分）；N 越大越慢">
           <option value="1">关闭（单次）</option>
@@ -512,6 +521,13 @@ export function createTraining(ctx) {
             <option value="ja">ja（日语）</option>
             <option value="zh">zh（中文·跨语）</option>
             <option value="en">en（英语·跨语）</option>
+          </select>
+        </label>
+        <label>合成引擎
+          <select id="tf-batch-engine" title="自动=中文句走 IndexTTS-2.5、日/英句走 GPT-SoVITS（混合批量逐句分派）">
+            <option value="auto">自动（中文 IndexTTS·日/英 GPT-SoVITS）</option>
+            <option value="gptsovits">仅 GPT-SoVITS</option>
+            <option value="indextts">仅 IndexTTS-2.5</option>
           </select>
         </label>
         <label>台词列表 <textarea id="tf-batch-texts" rows="6" placeholder="每行一句，最多 200 句"></textarea></label>
@@ -544,6 +560,7 @@ export function createTraining(ctx) {
           project_id: state.currentProject ? state.currentProject.id : null,
           exp_name: r.exp, texts,
           text_lang: ($("#tf-batch-language") || {}).value || "ja",
+          engine: ($("#tf-batch-engine") || {}).value || "auto",
         }) });
       // 轮询任务
       const tid = j.task_id;
@@ -587,6 +604,8 @@ export function createTraining(ctx) {
       min_score: Number(pick("#tf-min-score", "0")) || 0,
       hq_model: pick("#tf-hq-model", "large-v3") || "large-v3",
       hq_retext: pick("#tf-hq-retext", "1") === "1",
+      indextts_root: pick("#tf-ix-root", "").trim() || undefined,
+      indextts_python: pick("#tf-ix-python", "").trim() || undefined,
     };
     try {
       const j = await api("/api/training/config", { method: "POST",
@@ -619,6 +638,7 @@ export function createTraining(ctx) {
           ref_name: refClip ? refClip.wav : null,
           language: $("#tf-language") ? $("#tf-language").value : "ja",
           text_lang: ($("#tf-infer-language") || {}).value || "ja",
+          engine: ($("#tf-infer-engine") || {}).value || "auto",
           best_of_n: bestOfN,
         }) });
       const audio = $("#train-infer-audio");
