@@ -28,18 +28,21 @@ TEXTS = {
 def main() -> None:
     ref = sys.argv[1] if len(sys.argv) > 1 else str(REF / "ref_long_s2fcb819717.wav")
     sys.path.insert(0, str(REPO))
-    from indextts.infer_v2 import IndexTTS2
+    # 2.5 专属加载器（infer_v2 是 IndexTTS-2.0 的——用它加载 2.5 权重不报错
+    # 但语义全错，输出为「语音形状的噪声」，2026-10-06 实锤）
+    from indextts.infer_v2_5 import IndexTTS2
 
     OUT.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     tts = IndexTTS2(cfg_path=str(REPO / "checkpoints" / "config.yaml"),
-                    model_dir=str(REPO / "checkpoints"), use_fp16=True)
+                    model_dir=str(REPO / "checkpoints"), use_bf16=True)
     print(f"model loaded in {time.time() - t0:.0f}s", flush=True)
 
     for key, text in TEXTS.items():
         out_path = OUT / f"ix_{key}.wav"
         t = time.time()
-        tts.infer(spk_audio_prompt=ref, text=text, output_path=str(out_path))
+        tts.infer(spk_audio_prompt=ref, text=text, lang="ZH",
+                  output_path=str(out_path))
         dur = sf_duration(out_path)
         print(f"{key} | {time.time() - t:5.1f}s | out {dur:.1f}s | {text}", flush=True)
 
