@@ -10,9 +10,9 @@ import soundfile as sf
 from app import gptsovits, train_eval
 
 
-def _seg(start, end, text, item_id="i1", score=None):
+def _seg(start, end, text, item_id="i1", score=None, source_name=""):
     return SimpleNamespace(start=start, end=end, text=text, item_id=item_id,
-                           score=score)
+                           score=score, source_name=source_name)
 
 
 def _mk_src(tmp_path, item_id: str, seconds: float = 30.0) -> str:
@@ -26,14 +26,26 @@ def _mk_src(tmp_path, item_id: str, seconds: float = 30.0) -> str:
 
 
 def _setup(tmp_path):
-    """三条素材：i1=4s 叙述、i2=3.8s 感叹、i3=5s 长句文本对应段。"""
+    """三条素材：i1=4s 叙述（q95）、i2=3.8s 感叹（q96）、i3=5s 长句（q90）。
+
+    分数均 ≥93 过底噪过滤线（零样本克隆会连 ref 底噪学进输出，低分段
+    先被 clean 池筛掉）；「整池低分放宽」路径由 test_pick_ref_low_scores_fallback 覆盖。"""
     sources = {k: _mk_src(tmp_path, k) for k in ("i1", "i2", "i3")}
     segs = [
         _seg(0, 4.0, "普通の叙述文です。", "i1", score=95),
-        _seg(10, 13.8, "本当に嬉しいの、ありがとう！", "i2", score=88),  # 3.8s 感叹
+        _seg(10, 13.8, "本当に嬉しいの、ありがとう！", "i2", score=96),  # 3.8s 感叹
         _seg(20, 25.0, "长句です。" * 5, "i3", score=90),
     ]
     return segs, sources
+
+
+def test_pick_ref_low_scores_fallback(tmp_path) -> None:
+    """整池分数低于 93（BGM 残留/混响嫌疑）→ 放宽过滤照常选，不硬拒绝。"""
+    sources = {k: _mk_src(tmp_path, k) for k in ("i1",)}
+    segs = [_seg(0, 4.0, "普通の叙述文です。", "i1", score=80)]
+    wav, _ = train_eval.pick_ref_for_text(segs, sources, "テストです。",
+                                          ref_dir=tmp_path / "rc")
+    assert wav.endswith("ref_i1_0.00_4.00.wav")
 
 
 def test_pick_ref_exclaim_matches_exclaim(tmp_path) -> None:
@@ -49,6 +61,7 @@ def test_pick_ref_exclaim_matches_exclaim(tmp_path) -> None:
 def test_pick_ref_long_matches_long(tmp_path) -> None:
     """合成长句 → 优先长 ref。"""
     segs, sources = _setup(tmp_path)
+    segs[2] = _seg(20, 25.0, "长句です。" * 5, "i3", score=94)  # 过底噪线
     wav, _ = train_eval.pick_ref_for_text(segs, sources, "あ" * 90 + "。",
                                           ref_dir=tmp_path / "rc")
     assert wav.endswith("ref_i3_20.00_25.00.wav")
@@ -129,9 +142,36 @@ def test_pick_ref_zh_text_uses_chinese_rate(tmp_path) -> None:
     segs = [
         _seg(0, 4.0, "普通の叙述文です。", "i1", score=95),
         _seg(10, 13.8, "本当に嬉しいの、ありがとう！", "i2", score=88),
-        _seg(20, 29.0, "这是很长的中文叙述文本，" * 3, "i3", score=90),  # 9s 中文长句
+        _seg(20, 29.0, "这是很长的中文叙述文本，" * 3, "i3", score=94),  # 9s 中文长句
     ]
     wav, prompt = train_eval.pick_ref_for_text(segs, sources, "今" * 50,
                                                ref_dir=tmp_path / "rc")
     assert wav.endswith("ref_i3_20.00_29.00.wav")
     assert prompt == "这是很长的中文叙述文本，" * 3
+
+
+def test_pick_ref_prefers_studio_source(tmp_path) -> None:
+    """录音棚来源素材（游戏语音）优先于 TV 素材——TV 素材即使静态底噪低，
+    混响尾/房间反射也会被零样本克隆学进输出（2026-10-06 决定性实验：
+    同文本 TV 3s ref → 输出 floor 0.0108 毛躁；游戏 9.3s ref → 0.0000）。
+
+    测试素材：TV 段垫白噪声（模拟房间底噪，floor 高）；studio 段纯正弦
+    （floor 低）——双重过滤（来源惩罚 + 底噪门）都指向 studio。"""
+    sr = 16000
+    for k, noise in (("tv", 0.02), ("studio", 0.0)):
+        n = sr * 30
+        t = (np.arange(n) % sr).astype("float32") / 1000.0 * 0.3
+        if noise:
+            rng = np.random.default_rng(7)
+            t = t + rng.normal(0, noise, n).astype("float32")
+        sf.write(tmp_path / f"{k}.wav", t, sr)
+    sources = {"tv": str(tmp_path / "tv.wav"), "studio": str(tmp_path / "studio.wav")}
+    segs = [
+        _seg(0, 5.0, "普通の叙述文です。", "tv", score=99),          # TV 高分但非录音棚+带噪
+        _seg(10, 15.0, "ゲームのセリフです、普通の長さ。", "studio", score=95,
+             source_name="Genshin_荧JP增量01"),                       # 录音棚来源
+    ]
+    wav, prompt = train_eval.pick_ref_for_text(segs, sources, "テストです、普通です。",
+                                               ref_dir=tmp_path / "rc")
+    assert wav.endswith("ref_studio_10.00_15.00.wav")
+    assert prompt == "ゲームのセリフです、普通の長さ。"

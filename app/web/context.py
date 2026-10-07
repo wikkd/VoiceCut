@@ -168,7 +168,8 @@ class WebContext:
                     text=text, item_id=item.id, language=lang,
                     speaker="", note="",
                     score=(float(s["q"]) if s.get("q") is not None else None),
-                    locked=bool(s.get("locked"))))
+                    locked=bool(s.get("locked")),
+                    source_name=item.name))
                 sources[item.id] = item.wav_path
         majority = max(lang_counts, key=lang_counts.get) if lang_counts else "ja"
         return segs, sources, majority

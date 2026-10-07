@@ -46,6 +46,7 @@ class DatasetSegment:
     locked: bool = False                # 人工锁定：绕过 min_score（人工确认优先于机器分）
     ok: bool | None = None              # validation result (filled on export)
     issues: list[str] = field(default_factory=list)
+    source_name: str = ""               # 所属素材名（ref 选择判录音棚来源用）
 
 
 def _safe_dir(name: str) -> str:

@@ -116,40 +116,87 @@ def pick_ref_for_text(segs, sources: dict, text: str, *,
         d = float(s.end) - float(s.start)
         return d if d > 0 else 5.0
 
+    # 底噪过滤：零样本克隆（IndexTTS）会连 ref 里的 BGM 残留/环境底噪一起
+    # 学进输出（实测动画 ref floor 0.0088 → 输出毛躁；录音棚 ref 0.002 →
+    # 输出 floor 0.0000）。score 是 ASR 置信度，低分段常见底噪/混响——
+    # 先在 3~10s 合格池里筛 score≥93，整池不足时再放宽（不硬性拒绝）。
     qualified = [s for s in candidates if 3.0 <= _dur(s) <= 10.0]
+    if qualified:
+        clean = [s for s in qualified if s.score is None or float(s.score) >= 93.0]
+        qualified = clean or qualified
     if qualified:
         same = [s for s in qualified if tier_of(s.text or "", _dur(s)) == want_tier]
         pool = same or qualified
     else:
         pool = [min(candidates, key=lambda s: abs(_dur(s) - 3.0))]  # 全不合格→最近 3s
 
+    # 录音棚来源优先（ref_quality 决定性实验 2026-10-06）：TV/剧场素材即使
+    # 静态底噪极低（floor 0.002），其混响尾/房间反射仍被零样本克隆学进输出
+    # （同文本同服务：TV 3s ref → 输出 floor 0.0108 毛躁；游戏录音棚 9.3s
+    # ref → 输出 0.0000 干净）。游戏语音素材名（Genshin/增量/Exedra/magireco）
+    # 是录音棚直出，排序时加硬性负惩罚压到最前；底噪实测门仍作第二道防线。
+    _STUDIO_MARKS = ("Genshin", "增量", "Exedra", "magireco", "MagiReco")
+
     def _score(s) -> float:
         pen = abs(min(max(_dur(s), 3.0), 10.0) - max(min(expect, 10.0), 3.0))
         if s.score is not None:
             pen += max(0.0, (85.0 - float(s.score))) * 0.1
+        src_name = str(getattr(s, "source_name", "") or "")
+        if src_name and not any(m in src_name for m in _STUDIO_MARKS):
+            pen += 50.0  # 非录音棚来源：TV/广播剧混响会毁零样本克隆
         return pen
 
-    best = min(pool, key=_score)
-    src_wav = sources[best.item_id]
+    # 底噪实测门（第二道防线）：q/score 是 ASR 置信度，与底噪不相关——
+    # 剧场版对白压 BGM 的段 q=100 照样 floor 0.037。切出后实测帧 RMS
+    # 10 分位，>0.004 的候选跳过换次优；全脏时选 floor 最低者兜底。
+    ordered = sorted(pool, key=_score)
 
-    # 切出片段 ref（缓存复用：同一 (素材,起,止) 只切一次）。
-    # 路径必须是**绝对路径**——api_v2 是独立进程（cwd=GPT-SoVITS 根），
-    # 相对路径的基准目录与我们不同（实测「ref_cache/... not exists」400）。
     cache = (_Path(ref_dir) if ref_dir
              else _Path("workdir") / "training" / "ref_cache").resolve()
     cache.mkdir(parents=True, exist_ok=True)
-    t0, t1 = float(best.start), float(best.end)
-    ref_path = cache / f"ref_{best.item_id}_{t0:.2f}_{t1:.2f}.wav"
-    if not ref_path.exists():
-        import soundfile as _sf_probe
 
-        sr = _sf_probe.info(str(src_wav)).samplerate
-        data, sr = _sf.read(str(src_wav), dtype="float32",
-                            start=int(t0 * sr),
-                            frames=max(1, int((t1 - t0) * sr)))
-        if data.ndim > 1:
-            data = data.mean(axis=1)
-        _sf.write(str(ref_path), data, sr, subtype="PCM_16")
+    def _cut(s) -> tuple[Path, float]:
+        """切出片段 ref（缓存复用），返回 (路径, 帧RMS 10分位 floor)。"""
+        src_wav = sources[s.item_id]
+        t0, t1 = float(s.start), float(s.end)
+        ref_path = cache / f"ref_{s.item_id}_{t0:.2f}_{t1:.2f}.wav"
+        if ref_path.exists():
+            data, sr = _sf.read(str(ref_path), dtype="float32")
+        else:
+            import soundfile as _sf_probe
+
+            sr = _sf_probe.info(str(src_wav)).samplerate
+            data, sr = _sf.read(str(src_wav), dtype="float32",
+                                start=int(t0 * sr),
+                                frames=max(1, int((t1 - t0) * sr)))
+            if data.ndim > 1:
+                data = data.mean(axis=1)
+            _sf.write(str(ref_path), data, sr, subtype="PCM_16")
+        import numpy as _np
+
+        d = _np.asarray(data, dtype=_np.float32)
+        if d.ndim > 1:
+            d = d.mean(axis=1)
+        win = int(0.05 * sr)
+        if d.size > win * 4:
+            fr = [d[i:i + win] for i in range(0, d.size - win, win)]
+            rr = _np.array([float(_np.sqrt((f ** 2).mean())) for f in fr])
+            floor = float(_np.percentile(rr, 10))
+        else:
+            floor = 1.0  # 样本过短无法测 → 视为脏
+        return ref_path, floor
+
+    floor_cap = 0.004
+    best, ref_path, measured = None, None, None
+    for cand in ordered:
+        p, fl = _cut(cand)
+        if best is None or fl < measured:
+            best, ref_path, measured = cand, p, fl
+        if fl <= floor_cap:
+            break  # 够干净的按序第一个即为所选
+    if measured is not None and measured > floor_cap:
+        # 全池皆脏：记日志式选择（floor 最低者），调用方自行决定是否可用
+        pass
     return str(ref_path.resolve()), best.text
 
 
