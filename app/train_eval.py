@@ -133,19 +133,24 @@ def pick_ref_for_text(segs, sources: dict, text: str, *,
     # 录音棚来源优先（ref_quality 决定性实验 2026-10-06）：TV/剧场素材即使
     # 静态底噪极低（floor 0.002），其混响尾/房间反射仍被零样本克隆学进输出
     # （同文本同服务：TV 3s ref → 输出 floor 0.0108 毛躁；游戏录音棚 9.3s
-    # ref → 输出 0.0000 干净）。游戏语音与广播剧人声提纯版是录音棚级直出
-    # （广播剧人声版实测 floor 0.0000~0.0002，且是圆本尊影视声线——游戏
-    # 「荧」声线与动画「圆」有差，用户听感反馈音色不对）；底噪实测门第二防线。
+    # ref → 输出 0.0000 干净）。
+    # 声线定案（2026-10-06 用户 A/B 实听）：广播剧人声提纯版（圆本尊声线）
+    # 完胜游戏「荧」声线——录音棚来源内部再分层：广播剧提纯版（_人声/_降噪）
+    # 最优 +0 加权，游戏素材 +5 轻惩罚，非录音棚 +50 硬压。底噪实测门第二防线。
     _STUDIO_MARKS = ("Genshin", "增量", "Exedra", "magireco", "MagiReco",
                      "_人声", "_降噪")
+    _PREFERRED_MARKS = ("_人声", "_降噪")
 
     def _score(s) -> float:
         pen = abs(min(max(_dur(s), 3.0), 10.0) - max(min(expect, 10.0), 3.0))
         if s.score is not None:
             pen += max(0.0, (85.0 - float(s.score))) * 0.1
         src_name = str(getattr(s, "source_name", "") or "")
-        if src_name and not any(m in src_name for m in _STUDIO_MARKS):
-            pen += 50.0  # 非录音棚来源：TV/广播剧混响会毁零样本克隆
+        if src_name:
+            if not any(m in src_name for m in _STUDIO_MARKS):
+                pen += 50.0  # 非录音棚来源：混响会毁零样本克隆
+            elif not any(m in src_name for m in _PREFERRED_MARKS):
+                pen += 5.0   # 游戏「荧」声线≠圆本尊，广播剧提纯版优先
         return pen
 
     # 底噪实测门（第二道防线）：q/score 是 ASR 置信度，与底噪不相关——

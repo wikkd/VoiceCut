@@ -175,3 +175,24 @@ def test_pick_ref_prefers_studio_source(tmp_path) -> None:
                                                ref_dir=tmp_path / "rc")
     assert wav.endswith("ref_studio_10.00_15.00.wav")
     assert prompt == "ゲームのセリフです、普通の長さ。"
+
+
+def test_pick_ref_drama_vocal_beats_game(tmp_path) -> None:
+    """声线定案（2026-10-06 用户实听）：广播剧人声版（圆本尊）优先于游戏素材
+    （荧声线≠圆声线）——录音棚池内部分层：_人声/_降噪 > 游戏 > 非录音棚。"""
+    sr = 16000
+    for k in ("game", "drama"):
+        n = sr * 30
+        t = (np.arange(n) % sr).astype("float32") / 1000.0 * 0.3
+        sf.write(tmp_path / f"{k}.wav", t, sr)
+    sources = {k: str(tmp_path / f"{k}.wav") for k in ("game", "drama")}
+    segs = [
+        # 游戏段时长更贴近 4s 测试文本、分更高——但声线层输给广播剧
+        _seg(0, 5.0, "ゲームのセリフ。", "game", score=99,
+             source_name="Genshin_荧JP增量01"),
+        _seg(10, 15.5, "えっと、今日はね、ちょっとだけ特別な気がするんだ。",
+             "drama", score=95, source_name="【魔圆】广播剧CD01_人声"),
+    ]
+    wav, prompt = train_eval.pick_ref_for_text(segs, sources, "テストです、普通です。",
+                                               ref_dir=tmp_path / "rc")
+    assert wav.endswith("ref_drama_10.00_15.50.wav")
