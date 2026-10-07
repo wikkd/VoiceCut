@@ -1438,7 +1438,7 @@ def _batch_infer_worker(c, project_id: str, role_id: str, role: dict,
                 if n_bon > 1:
                     wav = gptsovits_mod.infer_best_of_n(settings, exp, n=n_bon, **common)
                 else:
-                    wav = gptsovits.infer(settings, exp, **common)
+                    wav = gptsovits_mod.infer(settings, exp, **common)
             if opts.get("loudnorm", True):
                 wav = gptsovits_mod.loudnorm_wav(wav)
             name = f"{i:03d}.wav"

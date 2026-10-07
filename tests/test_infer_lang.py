@@ -274,3 +274,22 @@ def test_training_stops_indextts_server(app_ctx, monkeypatch):
     assert callable(training_mod.indextts_mod.stop_server)
     training_mod.indextts_mod.stop_server()
     assert stopped == [1]
+
+
+def test_batch_worker_single_shot_gptsovits(app_ctx, patched_refs, monkeypatch):
+    """回归：批量 best_of_n<=1 且 gptsovits 引擎时走单次 infer（曾有裸名
+    gptsovits 未导入的 NameError——模块只导入了 gptsovits_mod）。"""
+    client, c, pid = app_ctx
+    calls = []
+
+    def fake_infer(settings, exp, **kw):
+        calls.append(kw)
+        return b"fakewav"
+
+    monkeypatch.setattr(gptsovits, "infer", fake_infer)
+    res = training_mod._batch_infer_worker(
+        c, pid, "r-lang", {"id": "r-lang", "name": "圆", "train_exclude": []},
+        "exp-lang", ["こんにちは。"],
+        {"best_of_n": 1, "loudnorm": False, "text_lang": "ja",
+         "engine": "gptsovits"})
+    assert res["ok"] == 1 and len(calls) == 1
