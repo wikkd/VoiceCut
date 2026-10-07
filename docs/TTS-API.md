@@ -189,7 +189,58 @@ web 层入口 `_pick_ref_clip(segs, sources, text)`：text 非空走上述逻辑
 
 ---
 
-## 4. 产物路径约定（`workdir/training/` 下）
+## 5. 快速响应式合成（流式）
+
+长段对话不想等整段合成完：提交后按 **2~3 句一段**（30~80 字）切分，逐段合成，每段就绪即可播放。
+
+### 5.1 提交
+
+```
+POST /api/training/roles/<role_id>/stream-infer
+```
+
+请求体与单句 infer 同构（`text` 放整段长文本）；响应：
+
+```json
+{"task_id": "<12位hex>", "segments": 7, "exp": "鹿目圆-v3-final"}
+```
+
+切分规则：按标点（`，。！？、；：,.!?;:\n`）断句，累积 2~3 句且 30~80 字成段；无标点超长文本按 80 字硬切。`engine=auto` 时逐段判语言（假名→ja 走 GPT-SoVITS、无假名有汉字→zh 走 IndexTTS）。### 5.2 轮询分段就绪清单
+
+```
+GET /api/training/roles/<role_id>/stream-segments/<task_id>
+```
+
+```json
+{"task_id": "…", "status": "running", "ready": 2, "total": 7,
+ "segments": [{"index": 1, "url": "/api/training/stream-audio/<task_id>_001.wav",
+               "text": "…", "duration": 6.8, "engine": "indextts"}]}
+```
+
+`segments` 只含已就绪段（按 index 升序）；`status=done` 后含 `ok`（成功段数）与 `full`（整段拼接 `full.wav` 的下载 url）。运行中读 partial 内存通道，结束后读任务 result。
+
+### 5.3 取分段音频
+
+```
+GET /api/training/stream-audio/<task_id>_<NNN>.wav
+```
+
+URL 带 task_id 前缀防跨任务串名；非法格式 400，不存在 404。
+
+### 5.4 前端行为（参考实现，training.js doStreamInfer）
+
+轮询 1.2s → 新就绪段按 index 入播放队列 → `<audio>` 顺序播放（`onended` 接下一段）→ done 后显示整段下载链接。典型延迟：模型暖机后**首段约 10~15s** 就绪；冷启动首请求额外含双引擎模型加载（GPT-SoVITS api + IndexTTS 各 20~40s）。
+
+### 5.5 与普通合成的取舍
+
+- 段间衔接是 200ms 静音（各自独立合成），韵律连贯性弱于整段一次合成；
+- 段级 loudnorm，整段响度一致性略降；
+- 某段合成失败不中断整体（该段标记失败，其余照常）；
+- IndexTTS 段无 seed，偶发质量波动重合成该段即可。
+
+---
+
+## 6. 产物路径约定（`workdir/training/` 下）
 
 | 产物 | 路径 | 说明 |
 |---|---|---|
