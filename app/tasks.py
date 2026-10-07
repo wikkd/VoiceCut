@@ -449,6 +449,8 @@ class TaskManager:
         t["status"] = status
         t["message"] = message
         t["result"] = result
+        # partial 完成使命（result 已含全量），不再对外暴露
+        t.pop("partial", None)
         t["finished"] = time.time()
         if status == "done":
             t["progress"] = 1.0
@@ -475,6 +477,17 @@ class TaskManager:
                 self._persist_state(t)
                 t["_saved_progress"] = t["progress"]
                 t["_saved_message"] = t["message"]
+
+    def update_partial(self, task_id: str, partial: dict) -> None:
+        """worker 运行中发布部分结果（如流式合成的已就绪分段）。
+
+        只存内存任务 dict 并随 get() 返回（`partial` 键）；不落库——部分结果
+        的持久副本是产物文件本身（分段 wav），任务重启后无保留意义。"""
+        with self._lock:
+            t = self._tasks.get(task_id)
+            if t is None:
+                return
+            t["partial"] = partial
 
     def cancelled(self, task_id: str) -> bool:
         with self._lock:

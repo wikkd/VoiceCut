@@ -512,7 +512,10 @@ export function createTraining(ctx) {
         </select>
       </label>
       <button id="btn-train-infer" class="btn primary" ${trained ? "" : "disabled"}>合成试听</button>
+      <button id="btn-train-stream" class="btn" ${trained ? "" : "disabled"} title="长文本 2~3 句一段逐段合成，第一段就绪即开始播放">流式合成</button>
       <audio id="train-infer-audio" class="train-infer-audio" controls hidden></audio>
+      <div id="stream-status" class="infer-ref" hidden></div>
+      <a id="stream-full" class="btn" hidden>下载整段 full.wav</a>
       <div class="infer-ref">${trained ? "" : "需要先训练出 GPT + SoVITS 权重才能试听"}</div>
       <details class="batch-infer-panel" ${trained ? "" : "disabled"}>
         <summary>批量合成（配音导出）</summary>
@@ -538,8 +541,82 @@ export function createTraining(ctx) {
     `;
     const inferBtn = $("#btn-train-infer");
     if (inferBtn) inferBtn.addEventListener("click", doInfer);
+    const streamBtn = $("#btn-train-stream");
+    if (streamBtn) streamBtn.addEventListener("click", doStreamInfer);
     const batchBtn = $("#btn-batch-infer");
     if (batchBtn) batchBtn.addEventListener("click", doBatchInfer);
+  }
+
+  // ── 流式合成：分段即就绪即播 ──────────────────────────────
+  // 播放队列状态（与角色无关的模块级状态；重开一次合成即重置）
+  let streamQueue = [];      // 待播放的 {url, text}（按 index 序）
+  let streamPlaying = false;
+  let streamSeenIdx = 0;     // 已入队到的 index
+
+  async function doStreamInfer() {
+    const r = trainRoleSel();
+    if (!r) return;
+    const textEl = $("#tf-text");
+    const text = textEl ? textEl.value.trim() : "";
+    if (!text) return toast("请输入合成文本（长段对话适合流式）");
+    const btn = $("#btn-train-stream"), st = $("#stream-status"),
+          audio = $("#train-infer-audio"), fullA = $("#stream-full");
+    const bonSel = $("#tf-best-of-n");
+    const bestOfN = bonSel ? Number(bonSel.value) || 1 : 1;
+    if (btn) { btn.disabled = true; btn.textContent = "流式合成中…"; }
+    if (st) { st.hidden = false; st.textContent = "提交中…"; }
+    if (fullA) fullA.hidden = true;
+    streamQueue = []; streamPlaying = false; streamSeenIdx = 0;
+    if (audio) { audio.hidden = false; audio.pause(); }
+    try {
+      const j = await api(`/api/training/roles/${r.id}/stream-infer`, { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_id: state.currentProject ? state.currentProject.id : null,
+          exp_name: r.exp, text,
+          text_lang: ($("#tf-infer-language") || {}).value || "ja",
+          engine: ($("#tf-infer-engine") || {}).value || "auto",
+          best_of_n: bestOfN,
+        }) });
+      const poll = setInterval(async () => {
+        try {
+          const s = await api(`/api/training/roles/${r.id}/stream-segments/${j.task_id}`);
+          if (st) st.textContent = `第 ${s.ready}/${s.total} 段就绪` +
+            (s.status === "running" ? "（合成中…）" : "");
+          // 新就绪段按序入队
+          const fresh = (s.segments || []).filter(x => x.index > streamSeenIdx);
+          if (fresh.length) {
+            fresh.sort((a, b) => a.index - b.index);
+            streamSeenIdx = fresh[fresh.length - 1].index;
+            streamQueue.push(...fresh.map(x => ({ url: x.url, text: x.text })));
+            if (!streamPlaying) playNextStreamSegment(audio, st);
+          }
+          if (s.status === "done" || s.status === "error" || s.status === "cancelled") {
+            clearInterval(poll);
+            if (s.full) { if (fullA) { fullA.href = s.full; fullA.hidden = false; } }
+            if (btn) { btn.disabled = false; btn.textContent = "流式合成"; }
+            if (st && s.status === "done") {
+              st.textContent = `完成 ${s.ok}/${s.total} 段（播完队列即止）`;
+            } else if (st) st.textContent = "失败: " + s.status;
+          }
+        } catch (e) { /* 下轮再试 */ }
+      }, 1200);
+    } catch (e) {
+      if (st) { st.textContent = ""; st.hidden = true; }
+      if (btn) { btn.disabled = false; btn.textContent = "流式合成"; }
+      toast("提交失败: " + e.message, 8000);
+    }
+  }
+
+  function playNextStreamSegment(audio, st) {
+    if (!audio) return;
+    const next = streamQueue.shift();
+    if (!next) { streamPlaying = false; return; }
+    streamPlaying = true;
+    audio.src = next.url;
+    audio.play().catch(() => {});
+    if (st) st.textContent = `正在播放：${next.text.slice(0, 18)}…`;
+    audio.onended = () => playNextStreamSegment(audio, st);
   }
 
   async function doBatchInfer() {

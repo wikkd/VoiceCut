@@ -1486,3 +1486,218 @@ def api_training_batch_audio(name: str) -> object:
         return jsonify({"error": "not found"}), 404
     return send_from_directory(hits[0].parent, safe, mimetype="application/zip",
                                as_attachment=True)
+
+
+# ── 快速响应式合成（流式）：长文本 2~3 句一段逐段合成，分段即播 ──────────
+
+_SPLIT_RE = None  # 惰性编译（见 _split_text_balanced）
+
+
+def _split_text_balanced(text: str, *, min_chars: int = 30, max_chars: int = 80,
+                         max_sents: int = 3) -> list[str]:
+    """长文本均衡切分：按标点断句，累积 2~3 句且 30~80 字一段。
+
+    段太短则首段延迟收益小，太长则单段合成时间回到整段水平；2~3 句/30~80 字
+    是首段响应与韵律连贯的折中（用户定案）。无标点超长文本按 max_chars 硬切，
+    不在词中间断（IndexTTS 官方 split_text_by_punctuation 同策略）。"""
+    global _SPLIT_RE
+    import re as _re
+
+    if _SPLIT_RE is None:
+        _SPLIT_RE = _re.compile(r"(?<=[，。！？、；：,.!?;:\n])")
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = [p for p in _SPLIT_RE.split(text) if p.strip()]
+    # 无标点（切不出多句）或单句超长 → 硬切
+    if len(parts) <= 1:
+        return [text[i:i + max_chars] for i in range(0, len(text), max_chars)] or [text]
+    segments, cur, n_sents = [], "", 0
+    for part in parts:
+        # 单句自身超长 → 先硬切成 ≤max_chars 的块
+        while len(part) > max_chars:
+            if cur:
+                segments.append(cur)
+                cur, n_sents = "", 0
+            segments.append(part[:max_chars])
+            part = part[max_chars:]
+        if not part:
+            continue
+        if cur and (n_sents >= max_sents or len(cur) + len(part) > max_chars
+                    or (len(cur) >= min_chars and n_sents >= 2)):
+            segments.append(cur)
+            cur, n_sents = "", 0
+        cur += part
+        n_sents += 1
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+@bp.post("/api/training/roles/<role_id>/stream-infer")
+def api_training_stream_infer(role_id: str) -> object:
+    """快速响应式合成：长文本切 2~3 句一段逐段合成，任务化，分段即就绪即播。
+
+    请求体与单句 infer 同构（text 为长段对话）；响应 {"task_id", "segments",
+    "exp"}，分段就绪清单轮询 stream-segments 端点。"""
+    c = ctx()
+    body = request.get_json(force=True) or {}
+    project_id = body.get("project_id") or c.default_project_id()
+    role = next((ch for ch in c.project_pool(project_id) if ch["id"] == role_id), None)
+    if not role:
+        return jsonify({"error": "角色不存在"}), 404
+    text = (body.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "合成文本为空"}), 400
+    with c.training_lock:
+        if role_id in c.training_tasks:
+            return jsonify({"error": "训练进行中，请结束后再试（显存冲突）"}), 409
+    settings = gptsovits_mod.load_settings(c.cfg.workdir)
+    exp = body.get("exp_name") or c.role_exp(settings, role)
+    segments = _split_text_balanced(text)
+    if not segments:
+        return jsonify({"error": "切分后无有效内容"}), 400
+    tid = c.tasks.submit(_stream_infer_worker, c, project_id, role_id, role,
+                         exp, segments,
+                         {"best_of_n": int(body.get("best_of_n") or 0),
+                          "loudnorm": bool(body.get("loudnorm", True)),
+                          "text_lang": body.get("text_lang"),
+                          "engine": body.get("engine")},
+                         gpu=True, kind="tts")
+    return jsonify({"task_id": tid, "segments": len(segments), "exp": exp})
+
+
+def _stream_infer_worker(c, project_id: str, role_id: str, role: dict,
+                         exp: str, segments: list, opts: dict) -> dict:
+    """逐段合成：每段落盘 stream_{tid}/{i:03d}.wav 并立即上报就绪，
+    前端轮询 stream-segments 拿到新段即播，不等整段完成。"""
+    tid = c.tasks.current_task_id()
+    settings = gptsovits_mod.load_settings(c.cfg.workdir)
+    lang = gptsovits_mod.lang_map(settings.get("language") or "ja")
+    text_lang = gptsovits_mod.lang_map(str(opts["text_lang"])) if opts.get("text_lang") else lang
+    prompt_lang = "ja" if opts.get("text_lang") else lang
+    excluded = set(role.get("train_exclude") or [])
+    segs, sources = _ref_sources(c, project_id, role_id, excluded)
+    weights = _infer_weights(c, exp)
+    n_bon = max(1, int(opts.get("best_of_n") or 0))
+    out_dir = c.cfg.workdir / "training" / f"stream_{tid or 'manual'}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for i, seg_text in enumerate(segments, 1):
+        if tid:
+            c.tasks.update(tid, message=f"合成第 {i}/{len(segments)} 段：{seg_text[:20]}…",
+                           progress=(i - 1) / len(segments))
+        try:
+            ref_wav, prompt_text = _pick_ref_clip(segs, sources, text=seg_text)
+            engine_opt = (opts.get("engine") or "auto").lower()
+            if engine_opt == "auto":
+                line_lang = _auto_line_lang(seg_text, text_lang)
+            else:
+                line_lang = text_lang
+            engine = _resolve_engine(engine_opt, line_lang)
+            if engine == "indextts":
+                wav = indextts_mod.infer(settings, text=seg_text,
+                                         ref_wav=str(ref_wav), lang=line_lang)
+            else:
+                common = dict(text=seg_text, ref_wav=str(ref_wav),
+                              prompt_text=prompt_text, text_lang=line_lang,
+                              prompt_lang=prompt_lang, weights=weights)
+                if n_bon > 1:
+                    wav = gptsovits_mod.infer_best_of_n(settings, exp, n=n_bon, **common)
+                else:
+                    wav = gptsovits_mod.infer(settings, exp, **common)
+            if opts.get("loudnorm", True):
+                wav = gptsovits_mod.loudnorm_wav(wav)
+            name = f"{i:03d}.wav"
+            (out_dir / name).write_bytes(wav)
+            import soundfile as _sf
+            import io as _io
+            dur = 0.0
+            try:
+                dur = _sf.info(_io.BytesIO(wav)).duration
+            except Exception:  # noqa: BLE001
+                pass
+            lines.append({"index": i, "text": seg_text, "file": name, "ok": True,
+                          "duration": round(dur, 2), "engine": engine})
+            if tid:
+                c.tasks.update(tid, progress=i / len(segments),
+                               message=f"第 {i}/{len(segments)} 段就绪（{dur:.1f}s）")
+                # 运行中发布就绪清单（前端 stream-segments 端点实时可读）
+                c.tasks.update_partial(tid, {"total": len(segments),
+                                             "segments": list(lines)})
+        except Exception as exc:  # noqa: BLE001
+            lines.append({"index": i, "text": seg_text, "ok": False,
+                          "error": str(exc)[:160]})
+    ok = [l for l in lines if l["ok"]]
+    full_name = None
+    if ok:
+        # 拼接整段（200ms 静音过渡）供下载；流式播放不受此影响
+        import soundfile as _sf
+        import numpy as _np
+        import io as _io
+        chunks, sr = [], None
+        for l in ok:
+            d, s = _sf.read(str(out_dir / l["file"]), dtype="float32")
+            if d.ndim > 1:
+                d = d.mean(axis=1)
+            chunks.append(d)
+            sr = sr or s
+        gap = _np.zeros(int(0.2 * sr), dtype="float32")
+        joined = []
+        for j, d in enumerate(chunks):
+            joined.append(d)
+            if j < len(chunks) - 1:
+                joined.append(gap)
+        full_path = out_dir / "full.wav"
+        _sf.write(str(full_path), _np.concatenate(joined), sr, subtype="PCM_16")
+        full_name = full_path.name
+    if tid:
+        c.tasks.update(tid, progress=1.0,
+                       message=f"完成 {len(ok)}/{len(segments)} 段")
+    return {"dir": str(out_dir), "ok": len(ok), "total": len(segments),
+            "segments": lines, "full": full_name}
+
+
+@bp.get("/api/training/roles/<role_id>/stream-segments/<task_id>")
+def api_training_stream_segments(role_id: str, task_id: str) -> object:
+    """分段就绪清单：前端轮询此端点拿新就绪段的播放 url（按 index 顺序播）。"""
+    c = ctx()
+    t = c.tasks.get(task_id)
+    if t is None:
+        return jsonify({"error": "not found"}), 404
+    # 运行中读 partial（worker 逐段发布的就绪清单）；结束后读 result（全量）
+    lines = (t.get("partial") or {}).get("segments") or (t.get("result") or {}).get("segments") or []
+    total = (t.get("partial") or {}).get("total") or (t.get("result") or {}).get("total") or len(lines)
+    full = (t.get("result") or {}).get("full")
+    ready = [l for l in lines if l.get("ok")]
+    return jsonify({
+        "task_id": task_id, "status": t.get("status"),
+        "ready": len(ready), "total": total,
+        "ok": (t.get("result") or {}).get("ok"),
+        "full": full,
+        "segments": [{"index": l["index"],
+                      "url": f"/api/training/stream-audio/{task_id}_{l['file']}",
+                      "text": l["text"], "duration": l.get("duration", 0),
+                      "engine": l.get("engine")} for l in ready],
+    })
+
+
+@bp.get("/api/training/stream-audio/<name>")
+def api_training_stream_audio(name: str) -> object:
+    """流式分段音频服务：URL 名形如 {task_id}_001.wav，磁盘名是 001.wav
+    （URL 加 task_id 前缀防跨任务串名；name 校验防路径穿越）。"""
+    c = ctx()
+    safe = Path(name).name
+    if not safe.endswith(".wav") or "/" in safe or "\\" in safe:
+        return jsonify({"error": "bad name"}), 400
+    stem = safe[:-len(".wav")]
+    tid, _, seq = stem.rpartition("_")
+    # URL 名 {task_id}_001.wav → 磁盘名 001.wav（序号部分必须是纯数字）
+    if not tid or not seq or not all(ch in "0123456789abcdef" for ch in tid) \
+            or not seq.isdigit():
+        return jsonify({"error": "bad name"}), 400
+    disk_name = f"{seq}.wav"
+    hits = sorted((c.cfg.workdir / "training").glob(f"stream_{tid}/{disk_name}"))
+    if not hits:
+        return jsonify({"error": "not found"}), 404
+    return send_from_directory(hits[0].parent, hits[0].name, mimetype="audio/wav")
