@@ -133,9 +133,11 @@ def pick_ref_for_text(segs, sources: dict, text: str, *,
     # 录音棚来源优先（ref_quality 决定性实验 2026-10-06）：TV/剧场素材即使
     # 静态底噪极低（floor 0.002），其混响尾/房间反射仍被零样本克隆学进输出
     # （同文本同服务：TV 3s ref → 输出 floor 0.0108 毛躁；游戏录音棚 9.3s
-    # ref → 输出 0.0000 干净）。游戏语音素材名（Genshin/增量/Exedra/magireco）
-    # 是录音棚直出，排序时加硬性负惩罚压到最前；底噪实测门仍作第二道防线。
-    _STUDIO_MARKS = ("Genshin", "增量", "Exedra", "magireco", "MagiReco")
+    # ref → 输出 0.0000 干净）。游戏语音与广播剧人声提纯版是录音棚级直出
+    # （广播剧人声版实测 floor 0.0000~0.0002，且是圆本尊影视声线——游戏
+    # 「荧」声线与动画「圆」有差，用户听感反馈音色不对）；底噪实测门第二防线。
+    _STUDIO_MARKS = ("Genshin", "增量", "Exedra", "magireco", "MagiReco",
+                     "_人声", "_降噪")
 
     def _score(s) -> float:
         pen = abs(min(max(_dur(s), 3.0), 10.0) - max(min(expect, 10.0), 3.0))

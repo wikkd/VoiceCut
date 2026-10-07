@@ -152,6 +152,14 @@ class WebContext:
             if not item.wav_path or not Path(item.wav_path).exists():
                 continue
             proj = project_mod.load_project(self.cfg.workdir, item.id)
+            seg_wav = item.wav_path
+            if not proj["segments"] and item.derived_from:
+                # 提纯/派生素材自身无分段：借用母素材的片段（时间轴一致，
+                # 已验证原版↔人声版时长逐样本对齐），ref 与导出同享此逻辑。
+                parent = self.store.get(item.derived_from) if hasattr(self.store, "get") else None
+                if parent is not None:
+                    proj = project_mod.load_project(self.cfg.workdir, item.derived_from)
+                    seg_wav = item.wav_path  # 片段来自母素材，wav 用提纯版自己
             for s in proj["segments"]:
                 if s.get("characterId") != role_id:
                     continue
@@ -169,8 +177,8 @@ class WebContext:
                     speaker="", note="",
                     score=(float(s["q"]) if s.get("q") is not None else None),
                     locked=bool(s.get("locked")),
-                    source_name=item.name))
-                sources[item.id] = item.wav_path
+                    source_name=item.name))  # 提纯版自己的名字（带 _人声/_降噪 标记）
+                sources[item.id] = seg_wav
         majority = max(lang_counts, key=lang_counts.get) if lang_counts else "ja"
         return segs, sources, majority
 
