@@ -1,9 +1,9 @@
 """扩容 val 重评：60 条（冻结 val 138 条里分层轮转取 60），g4v15 vs v2-clean g8v20 同卷同 seed。
 结论稳定性验证：30 条的小样本数字在 60 条下是否复现。"""
 import sys, json, time
-sys.path.insert(0, r"C:\Users\FrostStarInquire\Desktop\VoiceCut")
+sys.path.insert(0, r"D:\VoiceCut")
 from pathlib import Path
-WORKDIR = Path(r"C:\Users\FrostStarInquire\Desktop\VoiceCut\workdir")
+WORKDIR = Path(r"D:\VoiceCut\workdir")
 from app import gptsovits, train_eval
 
 settings = gptsovits.load_settings(WORKDIR)

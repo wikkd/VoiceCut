@@ -26,6 +26,38 @@ _TTS = None
 _ARGS = None
 
 
+def _peak_normalize(wav_bytes: bytes) -> bytes:
+    """峰值归一化到 -1 dBFS。
+
+    背景：本机（RTX 5060 Ti / torch 2.8 cu128）上 bigvgan 输出幅度只有
+    ~0.003（正常应 ~0.5），wav 内容正确但电平低 ~44dB。引擎层根因未明，
+    在集成层做峰值归一兜底：静音（峰值近零）保持原样不放大噪声地板。
+    """
+    import io
+    import wave as _wave
+
+    with _wave.open(io.BytesIO(wav_bytes), "rb") as w:
+        params = w.getparams()
+        frames = w.readframes(params.nframes)
+    n = params.nframes * params.nchannels
+    samples = memoryview(frames).cast("h")
+    peak = max((abs(v) for v in samples), default=0)
+    if peak < 1 or peak > 32000:          # 全静音或已接近满幅：不动
+        return wav_bytes
+    gain = 32000 / peak
+    fixed = b"".join(
+        int(max(-32767, min(32767, v * gain))).to_bytes(2, "little", signed=True)
+        for v in samples
+    )
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(params.nchannels)
+        w.setsampwidth(params.sampwidth)
+        w.setframerate(params.framerate)
+        w.writeframes(fixed)
+    return buf.getvalue()
+
+
 def _load_model():
     global _TTS
     if _TTS is not None:
@@ -83,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
                     t0 = time.time()
                     tts.infer(spk_audio_prompt=ref, text=text, lang=lang,
                               output_path=str(out))
-                    data = out.read_bytes()
+                    data = _peak_normalize(out.read_bytes())
             print(f">> tts ok lang={lang} {time.time() - t0:.1f}s "
                   f"{len(data) / 1e6:.1f}MB", flush=True)
             self.send_response(200)

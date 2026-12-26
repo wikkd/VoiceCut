@@ -8,7 +8,7 @@ rem 存活中的子进程托住（console 在最后一个附着进程退出前�
 
 setlocal
 chcp 65001 >nul
-set "PROJ=C:\Users\FrostStarInquire\Desktop\VoiceCut"
+set "PROJ=D:\VoiceCut"
 set "PY=%PROJ%\.venv\Scripts\python.exe"
 set "LOGDIR=%PROJ%\workdir\logs"
 rem ffmpeg（S2 训练逐条解码用）只在 D:\ffmpeg，注册表 PATH 没有它——

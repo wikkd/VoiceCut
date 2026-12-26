@@ -41,6 +41,28 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 .\.venv\Scripts\python.exe voicecut.py
 ```
 
+## 命令行 vc 与终端页
+
+所有「操作型」动作（查任务、开训练、取消、试听…）都有命令行入口 `vc.py`
+（纯标准库，只调 REST API），并且**网页里的「终端」页跑的就是同一份 vc.py**——
+命令行与网页终端行为完全一致。
+
+```powershell
+vc status                          # 总览：健康 / CPU·GPU / 活动任务 / 训练状态
+vc tasks                           # 任务列表（cancel / wait / task 单查）
+vc roles                           # 训练角色总览（数据集 / 权重 / 运行态）
+vc train 鹿目圆 pipeline --wait    # 一键全链（也可 s2 / s1 / preprocess 单跑）
+vc infer 鹿目圆 "こんにちは" --out hi.wav
+vc import ep01.mp4 ep02.mp4        # 本地文件与 B站等 URL 混用，--project 可指定项目
+vc --help                          # 全动词表（约 30 个：清洗/切分/识别/打分/配置…）
+```
+
+- 网页窗口底部新增「终端」页：Tab 补全动词、↑↓ 历史、Ctrl+C 中断当前命令；
+  长命令（训练 `--wait`）增量回显进度，不占死页面。
+- 角色/项目/素材支持「id 或名称（唯一前缀也算）」双寻址。
+- 退出码契约：0 成功 / 1 HTTP或参数错 / 2 任务 error / 3 cancelled /
+  4 interrupted / 5 wait 超时（脚本可用）。
+
 ## 技术栈
 
 | 层 | 方案 |
@@ -58,6 +80,7 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 - `docs/DESIGN.md` — 设计文档（界面布局 / 工作流 / 数据流）
 - `docs/DEVELOPMENT.md` — 开发文档（架构 / 模块职责 / API / 快捷键）
 - `docs/TESTING.md` — 测试文档（环境 / 单元 / 回归）
+- `docs/HANDOVER-MAC-WORKER.md` — 交接文档（双机离线算力扩展：Mac worker / 智能路由 / 计划要求 / 封禁处置）
 
 ## 注意：GPT-SoVITS 词典
 

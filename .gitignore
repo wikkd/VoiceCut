@@ -63,5 +63,10 @@ rust/vc-audio/dist/
 # TS 工具链（仅开发期）
 node_modules/
 
-# TS 工具链（仅开发期）
-node_modules/
+# ── 大体积本地归档 / 第三方独立仓库（不进版本库）──────────────
+cold-storage/
+index-tts/
+
+# ── 本地工具工作记录 ──────────────────────────────────────
+.zcode/
+.zcodeignore

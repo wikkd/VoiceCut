@@ -1,0 +1,62 @@
+{
+  "release": "madoka-v3-final_g4v15",
+  "exp": "鹿目圆-v3-final",
+  "date": "2026-10-03",
+  "git_commit": "5f5e4b2",
+  "weights": {
+    "gpt": {
+      "file": "鹿目圆-v3-final-e4.ckpt",
+      "epoch": 4,
+      "md5": "f7e03f21b0c40f20dc61b3f9f291bffb",
+      "bytes": 155313888
+    },
+    "sovits": {
+      "file": "鹿目圆-v3-final_e15_s4965.pth",
+      "epoch": 15,
+      "md5": "5933bd4d6bbe09e144368e9e5359c181",
+      "bytes": 172765811
+    }
+  },
+  "training_data": {
+    "segments": 3651,
+    "minutes": 308.4,
+    "base": "GPT-SoVITS v2ProPlus"
+  },
+  "eval": {
+    "val_n": 60,
+    "seed": 20261002,
+    "cer_mean": 0.0528,
+    "cer_med": 0.037,
+    "sim": 0.5656,
+    "mos": 2.713,
+    "v2_cer_mean": 0.0773,
+    "v2_cer_med": 0.0476,
+    "tiers": {
+      "exclaim": {
+        "cer_med": 0.1364,
+        "n": 6
+      },
+      "normal": {
+        "cer_med": 0.037,
+        "n": 37
+      },
+      "long": {
+        "cer_med": 0.0385,
+        "n": 17
+      }
+    }
+  },
+  "samples": [
+    "001.wav",
+    "002.wav",
+    "003.wav",
+    "004.wav",
+    "005.wav"
+  ],
+  "refs": [
+    "ref_m-72f19ee1fd_1415.27_1421.27.wav",
+    "ref_m-72f19ee1fd_683.07_686.07.wav",
+    "ref_m-9346e28fca_228.22_232.55.wav",
+    "ref_m-c593f1d066_108.44_111.89.wav"
+  ]
+}

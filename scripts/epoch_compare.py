@@ -10,7 +10,7 @@ import urllib.request
 
 API = "http://127.0.0.1:9880"
 EXP = "鹿目圆"
-ROOT = "C:/Users/FrostStarInquire/Desktop/VoiceCut/GPT-SoVITS"
+ROOT = "D:/VoiceCut/GPT-SoVITS"
 TEXT = "こんにちは、私は鹿目まどか。魔法少女として、みんなを守るために戦うよ。どんなつらいことがあっても、絶対にあきらめない。だから、一緒に頑張ろうね?"
 REF = f"{ROOT}/logs/{EXP}/004.wav"  # 固定参考音频
 EPOCHS = [20, 30, 40]

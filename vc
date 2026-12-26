@@ -1,0 +1,6 @@
+#!/bin/sh
+# vc -- VoiceCut CLI shim for Git Bash (same contract as vc.cmd).
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+PY="$ROOT/.venv/Scripts/python.exe"
+[ -x "$PY" ] || PY=python
+exec "$PY" "$ROOT/vc.py" "$@"

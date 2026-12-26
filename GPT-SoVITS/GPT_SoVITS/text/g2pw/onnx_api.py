@@ -340,7 +340,15 @@ class G2PWOnnxConverter(_G2PWBaseOnnxConverter):
             os.path.join(self.model_dir, "g2pw.onnx"),
         )
 
-        if "CUDAExecutionProvider" in onnxruntime.get_available_providers():
+        # 2026-11-12: since the 2026-11-11 Windows updates, the CUDA EP wedges
+        # session.run() inside api_v2 (py-spy: one core spinning in
+        # onnxruntime_inference_collection.run); the same venv was healthy
+        # before. G2PW is small — run it on the vendor CPU fallback path;
+        # G2PW_FORCE_CPU=0 restores the CUDA EP choice.
+        if (
+            "CUDAExecutionProvider" in onnxruntime.get_available_providers()
+            and os.environ.get("G2PW_FORCE_CPU", "1") != "1"
+        ):
             self.session_g2pw = onnxruntime.InferenceSession(
                 onnx_path,
                 sess_options=sess_options,
